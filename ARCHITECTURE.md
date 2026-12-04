@@ -1,9 +1,18 @@
-# Architecture & Threat Model — Stage 1
+# Architecture & Threat Model — Stages 1-3
 
-Scope: this covers the Stage 2 vertical slice actually built in this repo
-(`companion/` + `extension/`), not the full 6-stage brief. Later stages
-(file access, MCP, skills, external providers, speech) get their own
-architecture notes when/if they're built — see "Go/no-go" at the end.
+Scope: this covers the Stage 2 vertical slice and the Stage 3 file/MCP
+addition actually built in this repo (`companion/` + `extension/`), not
+the full 6-stage brief. Stage 4 (skills) and beyond get their own notes
+when/if they're built — see "Go/no-go" at the end.
+
+**Note on how Stage 3 started:** the Stage 2 note below originally set
+a checkpoint — don't start Stage 3 until Stage 2 saw real, repeated,
+unprompted personal use, not just a guided demo. That checkpoint had
+not been met (Stage 2 had been live for about a day, used through a
+handful of supervised test runs) when Stage 3 was explicitly requested
+anyway. Recording that plainly rather than quietly dropping the
+checkpoint: the gate was a recommendation, the user's call overrides
+it, and this file should say so rather than imply the gate was passed.
 
 ## Boundary: extension vs. companion
 
@@ -15,13 +24,18 @@ architecture notes when/if they're built — see "Go/no-go" at the end.
   local companion, reads any tab it wasn't told to read, or submits a
   form / navigates / deletes anything.
 
-**Local companion app** (`companion/`) — model calls and audit log only.
+**Local companion app** (`companion/`) — model calls, file grants, and
+audit log.
 - Owns: calling local Ollama, validating the model's output against a
   strict schema, writing every request/approval/outcome to a local
-  SQLite audit log.
-- Never: touches the browser DOM directly, reads the filesystem beyond
-  its own SQLite file (file access is a later-stage feature, not built
-  yet), calls an external/cloud model (also a later-stage feature).
+  SQLite audit log, opening a native folder picker and tracking which
+  folders the user has explicitly granted (Stage 3), acting as the
+  client for the one local MCP server that actually reads file content
+  (Stage 3).
+- Never: touches the browser DOM directly, reads any file the user
+  hasn't explicitly granted through the native picker (a path typed
+  anywhere in the extension's UI cannot grant access — see Stage 3
+  below), calls an external/cloud model (still a later-stage feature).
 
 This mirrors the brief's Section 4 requirement to separate planning
 (model proposes) from execution (application code validates, asks for
@@ -75,6 +89,71 @@ If action_type == "draft_fill":
      input/change events, never submits anything
   -> side panel POSTs the outcome back to /log
 ```
+
+## Stage 3: file access + one MCP server
+
+**Explicit selection, enforced by a native dialog, not a typed path.**
+Folder access is granted through `companion/file_dialog.py`, which pops
+a real OS folder picker (`tkinter.filedialog.askdirectory`) when the
+side panel's "Allow a folder…" button is clicked. The chosen path is
+resolved (`os.path.realpath`, so a symlinked folder can't be used to
+quietly point a grant somewhere else) and stored as a row in a new
+`file_grants` SQLite table. There is no endpoint anywhere that accepts
+a path string and turns it into a grant — the brief's "a path typed
+into chat must not grant filesystem access" is enforced by the fact
+that no such code path exists, not by filtering one.
+
+**One MCP server, companion as the client.** `companion/mcp_server/filesystem_server.py`
+is a small server (using the official `mcp` Python SDK) exposing
+exactly two tools: `list_files(grant_id)` and `read_file(grant_id,
+relative_path)`. `companion/mcp_client.py` spawns it as a subprocess
+over stdio and calls those tools. This keeps the brief's
+planning/execution separation intact one layer deeper than Stage 2: the
+LLM still only ever proposes `answer`/`draft_fill` from whatever
+context it's given — file content is fetched *before* the LLM call, by
+the companion, through the MCP server, never by the model requesting a
+tool call directly. A full "model picks a tool, app validates and
+executes it" loop is a reasonable Stage 4+ extension once there's more
+than one tool worth routing between; forcing that abstraction in for a
+single fixed read-then-ask flow would be the premature-generalization
+this project has been trying to avoid.
+
+**The MCP server re-checks everything itself, independently of the
+companion's own checks.** Given a `grant_id`, it looks up the grant's
+path directly from the same SQLite database (not from whatever the
+companion's HTTP layer claims) and re-validates that a requested
+`relative_path` actually resolves inside that grant's (fully resolved)
+directory — rejecting absolute paths, `..` traversal, and symlinks that
+would resolve outside the granted folder. This is deliberate duplication
+with the companion's own pre-check in `/propose` (see `app.py`): if a
+future bug ever let an unapproved `grant_id`/path pair reach the MCP
+server, the server's own re-check is a second, independent line of
+defense. Verified live, not just asserted: `../../../etc/passwd`,
+`/etc/passwd`, a symlink inside a granted folder pointing to `/etc`,
+and a revoked grant ID were all tested against the real running server
+and correctly rejected (see Threat model #5 below).
+
+**Dependency isolation: a dedicated venv, not the system Python.**
+`mcp` is this project's first third-party dependency, installed into
+`companion/.venv/` (`requirements.txt`), never into the shared
+miniconda environment other local projects use. This was learned the
+hard way during Stage 3's build: a first, careless `pip install mcp`
+upgraded `httpx2`/`httpcore2` system-wide as transitive dependencies
+before this was caught and reverted. Stage 2's own endpoints still run
+fine on a bare `python3 app.py` with zero dependencies; only the
+`/files/*` endpoints need the venv, and they fail with a clear,
+specific error (not a crash) if `mcp` isn't importable — see
+`FILES_AVAILABLE` in `app.py`.
+
+**Honesty check: this is a software policy, not an OS sandbox.** The
+companion process already runs with the same filesystem permissions as
+whatever user started it — same as any other local script they run.
+File grants control what this application *agrees* to read and gives
+a clean audit trail for, not what the underlying OS process is capable
+of reading. If that distinction matters more later (e.g. a
+multi-user machine, or genuinely untrusted automation), it needs real
+OS-level sandboxing (containers, a restricted user account), not
+another layer of in-app checks.
 
 ## Permissions (least privilege, with one documented exception)
 
@@ -132,6 +211,21 @@ true in practice.
    separate hops (network + message-passing) with no code path that
    connects them without the user's two separate clicks in between
    (read page, then approve fill).
+5. **A file read escaping its granted folder, or a stale/revoked grant
+   being reused (Stage 3).** Checked twice, independently: once in
+   `app.py`'s `/propose` handler (rejects before even spawning the MCP
+   server if the grant isn't currently active), and again inside the
+   MCP server itself via fully-resolved-path containment (rejects
+   absolute paths, `..` traversal, and symlink escapes). Live-tested:
+   all four attack shapes above were actually attempted against the
+   running server and actually rejected, not just reasoned about.
+6. **The native folder-picker dialog itself.** `tkinter.filedialog`
+   runs in the companion's own process on the user's own display —
+   there's no remote or cross-user path to triggering it, so this adds
+   no new remote attack surface. The one real risk is social: a user
+   granting a folder far broader than they meant to (e.g. their whole
+   home directory) because the picker doesn't warn them. Worth a
+   clearer confirmation step if this gets used for real, not yet built.
 
 ## Provider / tool interfaces (typed, stubbed for later stages)
 
@@ -143,9 +237,12 @@ focused field"), implemented directly, not abstracted prematurely.
 
 ## Go/no-go checkpoint (per the build plan)
 
-Do not start Stage 3 (file access, MCP) or Stage 4 (skills) until
-Stage 2 has seen real, unprompted, repeated personal use — not just a
-working demo. If that doesn't happen, this architecture note and the
-working Stage 2 slice are still a complete, useful artifact on their
-own (reference + teaching material), and the rest of the brief stays
-parked.
+Stage 3 shipped ahead of its own checkpoint (see the note at the top of
+this file) — so the real checkpoint now sits in front of **Stage 4**
+(skill capture/versioning) instead: don't start it until Stage 2 *and*
+Stage 3's file/MCP addition have both seen real, unprompted, repeated
+personal use, not just the guided testing and live attack-simulation
+that validated them so far. If that doesn't happen, this architecture
+note and the working Stage 1-3 slice are still a complete, useful
+artifact on their own (reference + teaching material), and the rest of
+the brief stays parked.

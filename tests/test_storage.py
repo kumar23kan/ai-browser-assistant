@@ -47,3 +47,41 @@ def test_recent_runs_orders_newest_first(tmp_path):
     conn.commit()
     runs = storage.recent_runs(conn)
     assert [r["id"] for r in runs] == ["run-2", "run-1"]
+
+
+def test_record_proposal_stores_file_ref_when_given(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    storage.record_proposal(conn, "run-1", "goal", "model", None, "answer", {}, file_ref="3:notes.txt")
+    runs = storage.recent_runs(conn)
+    assert runs[0]["file_ref"] == "3:notes.txt"
+
+
+def test_add_and_list_active_file_grants(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    gid = storage.add_file_grant(conn, "/home/user/Documents/grants")
+    grants = storage.active_grants(conn)
+    assert len(grants) == 1
+    assert grants[0]["id"] == gid
+    assert grants[0]["path"] == "/home/user/Documents/grants"
+    assert grants[0]["revoked_at"] is None
+
+
+def test_get_grant_returns_none_for_unknown_id(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    assert storage.get_grant(conn, 999) is None
+
+
+def test_revoke_grant_removes_it_from_active_list(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    gid = storage.add_file_grant(conn, "/some/folder")
+    assert storage.revoke_grant(conn, gid) is True
+    assert storage.active_grants(conn) == []
+    assert storage.get_grant(conn, gid) is None  # get_grant only returns active grants
+
+
+def test_revoke_grant_returns_false_for_already_revoked_or_unknown(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    gid = storage.add_file_grant(conn, "/some/folder")
+    storage.revoke_grant(conn, gid)
+    assert storage.revoke_grant(conn, gid) is False  # already revoked
+    assert storage.revoke_grant(conn, 999) is False  # never existed

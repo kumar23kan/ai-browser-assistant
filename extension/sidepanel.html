@@ -40,6 +40,20 @@
   </section>
 
   <section>
+    <div class="row" style="margin-top:0;">
+      <button id="grant-folder-btn">Allow a folder…</button>
+    </div>
+    <div id="grants-list" class="muted" style="margin-top:6px;">No folders allowed yet.</div>
+    <div class="row" id="file-picker-row" style="display:none; align-items:center; margin-top:8px;">
+      <label class="muted" for="file-select" style="width:100%;">Include a file:</label>
+      <select id="file-select" style="width:100%;">
+        <option value="">(none)</option>
+      </select>
+    </div>
+    <div id="file-preview" class="page-preview" style="display:none; margin-top:6px;"></div>
+  </section>
+
+  <section>
     <label class="muted" for="goal">Goal</label>
     <textarea id="goal" placeholder="e.g. 'summarize this page' or 'draft a short reply to this email'"></textarea>
     <div class="row">

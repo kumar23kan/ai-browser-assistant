@@ -1,4 +1,5 @@
 __pycache__/
 *.pyc
 companion/audit_log.sqlite3
+companion/.venv/
 .pytest_cache/

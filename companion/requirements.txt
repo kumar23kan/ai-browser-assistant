@@ -1,0 +1,10 @@
+# Stage 3's one new dependency: the official MCP Python SDK, needed for
+# the filesystem MCP server + client (companion/mcp_server/,
+# companion/mcp_client.py). Stage 2's own endpoints (page read/propose)
+# still need nothing beyond the stdlib.
+#
+# Install into a dedicated venv, not the system/shared Python — see the
+# Stage 3 note in ARCHITECTURE.md for why that isolation matters here:
+#   python3 -m venv .venv
+#   ./.venv/bin/pip install -r requirements.txt
+mcp==2.3.0

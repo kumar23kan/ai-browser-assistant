@@ -1,19 +1,25 @@
-"""Local companion app — Stage 2 vertical slice.
+"""Local companion app — Stage 2 (page-based) + Stage 3 (files + MCP).
 
-Run with: python3 companion/app.py
-No third-party dependencies (stdlib only), matching the brief's
-local-first, least-privilege spirit and this repo's "small, reviewable
-stages" build strategy.
+Run with: companion/.venv/bin/python companion/app.py  (see README for
+venv setup) — Stage 2's own endpoints need nothing beyond the stdlib
+and still work if run with a bare `python3`, but the /files endpoints
+below need the `mcp` package, which only lives in companion/.venv (see
+ARCHITECTURE.md's Stage 3 note on why that dependency is isolated
+there instead of installed system-wide).
 
 Endpoints (all served on 127.0.0.1 only — never 0.0.0.0):
-  GET  /health            -> {"status": "ok", "ollama": bool}
-  GET  /pair               -> {"token": "..."}   (session token, see below)
-  POST /propose            -> build prompt, call Ollama, validate, log, return proposal
-  POST /log                -> update a run's final status (executed/rejected/failed)
-  GET  /runs                -> recent audit-log rows (debugging / activity view)
+  GET  /health                       -> {"status": "ok", "ollama": bool}
+  GET  /pair                         -> {"token": "..."}   (session token, see below)
+  POST /propose                      -> build prompt, call Ollama, validate, log, return proposal
+  POST /log                          -> update a run's final status (executed/rejected/failed)
+  GET  /runs                         -> recent audit-log rows (debugging / activity view)
+  POST /files/grant                  -> opens a native folder picker; grants that folder if one is chosen
+  GET  /files/grants                 -> list currently active grants
+  POST /files/grants/revoke          -> body {"id": N} -> revoke a grant
+  GET  /files/grants/<id>/files      -> list readable files under that grant (via the MCP server)
 
 Auth: a random token is generated at process start and handed to the
-extension via /pair. /propose, /log, and /runs require it in the
+extension via /pair. Every endpoint below /pair requires it in the
 `X-Companion-Token` header. This is a soft defense (anyone on this
 machine already shares the same trust boundary as the user); the harder
 defense is the Origin allow-list below, which blocks ordinary webpages'
@@ -22,6 +28,7 @@ JS from talking to this port at all. See ARCHITECTURE.md, Threat model #2.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -30,9 +37,23 @@ from propose import build_prompt, parse_model_response, ProposalError
 from providers import OllamaProvider, ProviderError, is_ollama_reachable
 import storage
 
+try:
+    import file_dialog
+    import mcp_client
+    FILES_AVAILABLE = True
+    _FILES_UNAVAILABLE_REASON = ""
+except ImportError as _exc:
+    file_dialog = None
+    mcp_client = None
+    FILES_AVAILABLE = False
+    _FILES_UNAVAILABLE_REASON = (
+        f"File features need the companion's venv (see README): {_exc}"
+    )
+
 HOST = "127.0.0.1"
 PORT = 8765
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
+GRANT_FILES_RE = re.compile(r"^/files/grants/(\d+)/files$")
 
 SESSION_TOKEN = secrets.token_urlsafe(24)
 DB_CONN = storage.connect()
@@ -102,6 +123,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
                 return
             self._send_json(200, {"runs": storage.recent_runs(DB_CONN)})
+        elif self.path == "/files/grants":
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            self._send_json(200, {"grants": storage.active_grants(DB_CONN)})
+        elif GRANT_FILES_RE.match(self.path):
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            self._handle_list_grant_files(int(GRANT_FILES_RE.match(self.path).group(1)))
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -119,6 +150,10 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_propose(body)
         elif self.path == "/log":
             self._handle_log(body)
+        elif self.path == "/files/grant":
+            self._handle_grant_folder()
+        elif self.path == "/files/grants/revoke":
+            self._handle_revoke_grant(body)
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -131,11 +166,36 @@ class Handler(BaseHTTPRequestHandler):
         goal = (body.get("goal") or "").strip()
         page_url = body.get("page_url") or None
         page_text = body.get("page_text") or ""
+        file_grant_id = body.get("file_grant_id")
+        file_relative_path = body.get("file_relative_path")
         if not goal:
             self._send_json(400, {"error": "goal is required"})
             return
 
-        prompt = build_prompt(goal=goal, page_url=page_url or "", page_text=page_text)
+        file_text = None
+        file_ref = None
+        if file_grant_id is not None and file_relative_path:
+            if not self._require_files_available():
+                return
+            try:
+                file_grant_id = int(file_grant_id)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "file_grant_id must be an integer"})
+                return
+            if storage.get_grant(DB_CONN, file_grant_id) is None:
+                self._send_json(400, {"error": f"no active grant with id {file_grant_id}"})
+                return
+            try:
+                file_text = mcp_client.read_file_via_mcp(file_grant_id, file_relative_path)
+            except mcp_client.MCPError as exc:
+                self._send_json(502, {"error": f"Could not read the selected file: {exc}"})
+                return
+            file_ref = f"{file_grant_id}:{file_relative_path}"
+
+        prompt = build_prompt(
+            goal=goal, page_url=page_url or "", page_text=page_text,
+            file_label=file_relative_path, file_text=file_text,
+        )
         try:
             raw = PROVIDER.generate(prompt)
             proposal = parse_model_response(raw)
@@ -147,6 +207,7 @@ class Handler(BaseHTTPRequestHandler):
             DB_CONN, proposal.id, goal, PROVIDER.model, page_url,
             proposal.action_type,
             {"text": proposal.text, "reasoning": proposal.reasoning, "field_hint": proposal.field_hint},
+            file_ref=file_ref,
         )
         self._send_json(200, {
             "id": proposal.id,
@@ -172,6 +233,53 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"no run with id {run_id!r}"})
             return
         self._send_json(200, {"ok": True})
+
+    # ---- Stage 3: file grants + MCP ------------------------------------
+    def _require_files_available(self) -> bool:
+        if not FILES_AVAILABLE:
+            self._send_json(503, {"error": _FILES_UNAVAILABLE_REASON})
+            return False
+        return True
+
+    def _handle_grant_folder(self) -> None:
+        if not self._require_token():
+            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+            return
+        if not self._require_files_available():
+            return
+
+        chosen_path = file_dialog.pick_folder()  # blocks on the native dialog — fine, single-threaded server
+        if chosen_path is None:
+            self._send_json(200, {"granted": False})
+            return
+        grant_id = storage.add_file_grant(DB_CONN, chosen_path)
+        self._send_json(200, {"granted": True, "id": grant_id, "path": chosen_path})
+
+    def _handle_revoke_grant(self, body: dict) -> None:
+        if not self._require_token():
+            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+            return
+        grant_id = body.get("id")
+        if not isinstance(grant_id, int):
+            self._send_json(400, {"error": "id (integer) is required"})
+            return
+        if not storage.revoke_grant(DB_CONN, grant_id):
+            self._send_json(404, {"error": f"no active grant with id {grant_id}"})
+            return
+        self._send_json(200, {"ok": True})
+
+    def _handle_list_grant_files(self, grant_id: int) -> None:
+        if not self._require_files_available():
+            return
+        if storage.get_grant(DB_CONN, grant_id) is None:
+            self._send_json(404, {"error": f"no active grant with id {grant_id}"})
+            return
+        try:
+            files = mcp_client.list_files_via_mcp(grant_id)
+        except mcp_client.MCPError as exc:
+            self._send_json(502, {"error": str(exc)})
+            return
+        self._send_json(200, {"files": files})
 
 
 def main() -> None:

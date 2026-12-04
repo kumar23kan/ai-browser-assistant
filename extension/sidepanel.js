@@ -9,6 +9,7 @@ let companionToken = null;
 let lastPageContext = null;   // { title, url, text } or null
 let lastProposalId = null;
 let lastProposalText = null;
+let selectedFile = null;      // { grantId, relativePath } or null — Stage 3
 
 const el = (id) => document.getElementById(id);
 
@@ -59,6 +60,7 @@ async function connectToCompanion() {
     companionToken = pair.token;
     statusPill.textContent = health.ollama ? "connected" : "connected (Ollama not running)";
     statusPill.className = health.ollama ? "pill ok" : "pill bad";
+    await refreshGrants();
   } catch (err) {
     statusPill.textContent = "not reachable — run: python3 companion/app.py";
     statusPill.className = "pill bad";
@@ -70,6 +72,95 @@ async function getActiveTabId() {
   if (!tab) throw new Error("No active tab found.");
   return tab.id;
 }
+
+// ---- Stage 3: file grants ------------------------------------------------
+async function refreshGrants() {
+  const listEl = el("grants-list");
+  const pickerRow = el("file-picker-row");
+  const select = el("file-select");
+  let grants = [];
+  try {
+    ({ grants } = await companionFetch("/files/grants"));
+  } catch (err) {
+    listEl.textContent = `Could not load folder grants: ${err.message}`;
+    return;
+  }
+
+  if (grants.length === 0) {
+    listEl.textContent = "No folders allowed yet.";
+    pickerRow.style.display = "none";
+    return;
+  }
+
+  listEl.innerHTML = "";
+  for (const grant of grants) {
+    const row = document.createElement("div");
+    row.style.marginBottom = "4px";
+    const label = document.createElement("span");
+    label.textContent = grant.path + " ";
+    const revokeBtn = document.createElement("button");
+    revokeBtn.textContent = "Revoke";
+    revokeBtn.addEventListener("click", async () => {
+      await companionFetch("/files/grants/revoke", { method: "POST", body: JSON.stringify({ id: grant.id }) });
+      await refreshGrants();
+    });
+    row.appendChild(label);
+    row.appendChild(revokeBtn);
+    listEl.appendChild(row);
+  }
+
+  // Rebuild the file picker from every currently-active grant.
+  select.innerHTML = '<option value="">(none)</option>';
+  for (const grant of grants) {
+    let files = [];
+    try {
+      ({ files } = await companionFetch(`/files/grants/${grant.id}/files`));
+    } catch (err) {
+      continue; // one grant failing to list shouldn't block the others
+    }
+    if (files.length === 0) continue;
+    const group = document.createElement("optgroup");
+    group.label = grant.path;
+    for (const relativePath of files) {
+      const option = document.createElement("option");
+      option.value = `${grant.id}::${relativePath}`;
+      option.textContent = relativePath;
+      group.appendChild(option);
+    }
+    select.appendChild(group);
+  }
+  pickerRow.style.display = "flex";
+}
+
+el("grant-folder-btn").addEventListener("click", async () => {
+  const listEl = el("grants-list");
+  listEl.textContent = "Waiting for you to pick a folder in the dialog that just opened…";
+  try {
+    const result = await companionFetch("/files/grant", { method: "POST" });
+    if (!result.granted) {
+      listEl.textContent = "No folder was chosen (dialog cancelled).";
+      await refreshGrants();
+      return;
+    }
+    await refreshGrants();
+  } catch (err) {
+    listEl.textContent = `Error: ${err.message}`;
+  }
+});
+
+el("file-select").addEventListener("change", () => {
+  const value = el("file-select").value;
+  const preview = el("file-preview");
+  if (!value) {
+    selectedFile = null;
+    preview.style.display = "none";
+    return;
+  }
+  const sep = value.indexOf("::");
+  selectedFile = { grantId: Number(value.slice(0, sep)), relativePath: value.slice(sep + 2) };
+  preview.style.display = "block";
+  preview.textContent = `Will include this file's content (read via the local MCP server) when you click Ask: ${selectedFile.relativePath}`;
+});
 
 // ---- UI wiring ----------------------------------------------------------
 el("read-btn").addEventListener("click", async () => {
@@ -115,6 +206,8 @@ el("ask-btn").addEventListener("click", async () => {
         goal,
         page_url: lastPageContext ? lastPageContext.url : null,
         page_text: lastPageContext ? lastPageContext.text : "",
+        file_grant_id: selectedFile ? selectedFile.grantId : null,
+        file_relative_path: selectedFile ? selectedFile.relativePath : null,
       }),
     });
     lastProposalId = proposal.id;
