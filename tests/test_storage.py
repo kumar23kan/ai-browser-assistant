@@ -85,3 +85,17 @@ def test_revoke_grant_returns_false_for_already_revoked_or_unknown(tmp_path):
     storage.revoke_grant(conn, gid)
     assert storage.revoke_grant(conn, gid) is False  # already revoked
     assert storage.revoke_grant(conn, 999) is False  # never existed
+
+
+def test_recent_activity_merges_runs_and_grant_events_newest_first(tmp_path):
+    conn = storage.connect(tmp_path / "test.sqlite3")
+    gid = storage.add_file_grant(conn, "/some/folder")
+    storage.record_proposal(conn, "run-1", "goal", "model", None, "answer", {},
+                            file_ref=f"{gid}:notes.txt")
+    storage.revoke_grant(conn, gid)
+    events = storage.recent_activity(conn)
+    assert {e["kind"] for e in events} == {"run", "grant", "revoke"}
+    assert [e["at"] for e in events] == sorted((e["at"] for e in events), reverse=True)
+    run = next(e for e in events if e["kind"] == "run")
+    assert run["file_ref"] == f"{gid}:notes.txt"
+    assert next(e for e in events if e["kind"] == "revoke")["path"] == "/some/folder"

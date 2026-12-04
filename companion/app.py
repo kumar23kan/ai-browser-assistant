@@ -12,7 +12,8 @@ Endpoints (all served on 127.0.0.1 only — never 0.0.0.0):
   GET  /pair                         -> {"token": "..."}   (session token, see below)
   POST /propose                      -> build prompt, call Ollama, validate, log, return proposal
   POST /log                          -> update a run's final status (executed/rejected/failed)
-  GET  /runs                         -> recent audit-log rows (debugging / activity view)
+  GET  /runs                         -> recent audit-log rows (debugging)
+  GET  /activity                     -> runs + folder grant/revoke events (side-panel log)
   POST /files/grant                  -> opens a native folder picker; grants that folder if one is chosen
   GET  /files/grants                 -> list currently active grants
   POST /files/grants/revoke          -> body {"id": N} -> revoke a grant
@@ -123,6 +124,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
                 return
             self._send_json(200, {"runs": storage.recent_runs(DB_CONN)})
+        elif self.path == "/activity":
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            self._send_json(200, {"events": storage.recent_activity(DB_CONN)})
         elif self.path == "/files/grants":
             if not self._require_token():
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})

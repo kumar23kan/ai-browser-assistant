@@ -123,3 +123,26 @@ def revoke_grant(conn: sqlite3.Connection, grant_id: int) -> bool:
     )
     conn.commit()
     return cur.rowcount > 0
+
+
+# --------------------------------------------------------------- activity
+def recent_activity(conn: sqlite3.Connection, limit: int = 30) -> list[dict]:
+    """Runs plus folder grant/revoke events, newest first, so the
+    side-panel log shows what files were used and when access was
+    given or taken away — not just asks."""
+    events: list[dict] = []
+    for run in recent_runs(conn, limit):
+        events.append({
+            "kind": "run", "at": run["created_at"], "status": run["status"],
+            "action_type": run["action_type"], "goal": run["goal"],
+            "file_ref": run.get("file_ref"),
+        })
+    for row in conn.execute("SELECT * FROM file_grants ORDER BY id DESC LIMIT ?", (limit,)):
+        grant = dict(row)
+        events.append({"kind": "grant", "at": grant["granted_at"],
+                       "grant_id": grant["id"], "path": grant["path"]})
+        if grant["revoked_at"]:
+            events.append({"kind": "revoke", "at": grant["revoked_at"],
+                           "grant_id": grant["id"], "path": grant["path"]})
+    events.sort(key=lambda e: e["at"], reverse=True)
+    return events[:limit]

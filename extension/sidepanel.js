@@ -276,11 +276,17 @@ el("toggle-log-btn").addEventListener("click", async () => {
     return;
   }
   try {
-    const { runs } = await companionFetch("/runs");
+    const { events } = await companionFetch("/activity");
     logEl.innerHTML = "";
-    for (const run of runs) {
+    for (const ev of events) {
       const li = document.createElement("li");
-      li.textContent = `[${run.status}] ${run.action_type || "?"} — "${run.goal}" (${run.created_at})`;
+      if (ev.kind === "run") {
+        const file = ev.file_ref ? ` · file: ${ev.file_ref.slice(ev.file_ref.indexOf(":") + 1)}` : "";
+        li.textContent = `[${ev.status}] ${ev.action_type || "?"} — "${ev.goal}"${file} (${ev.at})`;
+      } else {
+        const verb = ev.kind === "grant" ? "folder allowed" : "folder revoked";
+        li.textContent = `[${verb}] ${ev.path} (${ev.at})`;
+      }
       logEl.appendChild(li);
     }
     logEl.style.display = "block";
