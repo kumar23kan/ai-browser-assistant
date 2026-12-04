@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AI Browser Assistant</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; color: #1b1b1b; background: #fafafa; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  section { margin-bottom: 14px; padding: 10px; background: #fff; border: 1px solid #ddd; border-radius: 6px; }
+  button { font: inherit; padding: 6px 10px; border: 1px solid #bbb; border-radius: 4px; background: #f1f1f1; cursor: pointer; }
+  button:hover { background: #e6e6e6; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  button.primary:hover { background: #1d4ed8; }
+  button.danger { background: #fff; color: #b91c1c; border-color: #b91c1c; }
+  textarea, input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 6px; border: 1px solid #ccc; border-radius: 4px; }
+  textarea { resize: vertical; min-height: 50px; }
+  .muted { color: #666; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; }
+  .pill.ok { background: #dcfce7; color: #166534; }
+  .pill.bad { background: #fee2e2; color: #991b1b; }
+  .page-preview { max-height: 70px; overflow-y: auto; background: #f6f6f6; border: 1px solid #e5e5e5; border-radius: 4px; padding: 6px; font-size: 11px; white-space: pre-wrap; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .proposal-text { white-space: pre-wrap; background: #f6f6f6; border: 1px solid #e5e5e5; border-radius: 4px; padding: 8px; margin: 6px 0; }
+  ul#log { list-style: none; margin: 0; padding: 0; font-size: 11px; max-height: 110px; overflow-y: auto; }
+  ul#log li { padding: 3px 0; border-bottom: 1px dashed #eee; }
+</style>
+</head>
+<body>
+  <h1>AI Browser Assistant <span class="muted">— local-first MVP</span></h1>
+
+  <section>
+    <div><span class="muted">Companion:</span> <span id="companion-status" class="pill bad">checking…</span></div>
+  </section>
+
+  <section>
+    <button id="read-btn">Read current page</button>
+    <div id="page-info" class="muted" style="margin-top:6px;">No page read yet — nothing has been sent anywhere.</div>
+    <div id="page-preview" class="page-preview" style="display:none;"></div>
+  </section>
+
+  <section>
+    <label class="muted" for="goal">Goal</label>
+    <textarea id="goal" placeholder="e.g. 'summarize this page' or 'draft a short reply to this email'"></textarea>
+    <div class="row">
+      <button id="ask-btn" class="primary">Ask</button>
+    </div>
+  </section>
+
+  <section id="result-section" style="display:none;">
+    <div id="result-meta" class="muted"></div>
+    <div id="result-text" class="proposal-text"></div>
+    <div id="fill-hint" class="muted" style="display:none;">To fill a field: click into the field on the page, then click "Fill focused field" below (that click is the approval — nothing is written before it).</div>
+    <div class="row">
+      <button id="copy-btn" style="display:none;">Copy to clipboard</button>
+      <button id="fill-btn" class="primary" style="display:none;">Fill focused field</button>
+      <button id="reject-btn" class="danger">Reject / dismiss</button>
+    </div>
+    <div id="action-outcome" class="muted" style="margin-top:6px;"></div>
+  </section>
+
+  <section>
+    <button id="toggle-log-btn">Show recent activity</button>
+    <ul id="log" style="display:none;"></ul>
+  </section>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

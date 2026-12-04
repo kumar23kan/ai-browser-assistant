@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "AI Browser Assistant (local-first, Stage 2 MVP)",
+  "version": "0.1.0",
+  "description": "Reads the current page only when you click a button, asks a local Ollama model, and only fills a field you've already clicked into after you press Approve. Nothing else.",
+  "permissions": ["activeTab", "scripting", "sidePanel"],
+  "host_permissions": ["http://127.0.0.1:8765/*", "http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open AI Browser Assistant"
+  }
+}
