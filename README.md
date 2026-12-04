@@ -1,4 +1,4 @@
-# AI Browser Assistant — Stages 1-3
+# AI Browser Assistant — Stages 1-4
 
 Local-first browser assistant: a side-panel chat reads the current page
 only when you click a button, asks a local Ollama model, and only
@@ -8,8 +8,9 @@ explicitly allow through a real OS folder picker, never from a typed
 path. See `AI_BROWSER_ASSISTANT_BUILD_BRIEF.md` for the full original
 brief and `ARCHITECTURE.md` for what's actually built here, why
 localhost HTTP was chosen over Native Messaging, the MCP/file-grant
-design, and the full threat model. Skills, cloud providers, and speech
-(Stages 4-6) are not built yet; see the go/no-go checkpoint at the end
+design, and the full threat model. Stage 4 adds reviewable, versioned
+skills (saved recipes for repeated asks). Cloud providers and speech
+(Stages 5-6) are not built yet; see the go/no-go checkpoint at the end
 of `ARCHITECTURE.md`.
 
 ## Requirements
@@ -66,6 +67,14 @@ of `ARCHITECTURE.md`.
   the **Include a file** dropdown that appears — its content gets
   fenced into the prompt the same way page text is, only when you
   click Ask. **Revoke** removes a grant immediately.
+- After an Ask, click **Save as skill…** to create a *draft* skill,
+  review/edit it in the Skills section, and **Approve** it. Approved
+  skills show a **Run** button (also offered as a suggestion when your
+  typed goal matches its trigger words). Running a skill goes through the
+  same validator and the same Copy/Fill approval clicks as any ask.
+  **Edit…** makes a new draft version — the approved one stays active
+  until you approve the new one. **Export** copies the skill's full
+  version history as JSON; **Delete** removes it.
 - Click **Show recent activity** to see the local audit log (every
   propose/approve/reject and every file grant, timestamped, nothing
   sent off this machine).
@@ -80,7 +89,9 @@ construction (page *and file* content are fenced as data, not
 instructions), the action-type validator (rejects anything outside
 `{"answer", "draft_fill"}` — verified live against a real
 prompt-injection attempt), the audit-log read/write/status-transition
-logic, and file-grant add/list/revoke. The MCP server/client pair
+logic, file-grant add/list/revoke, and the skill lifecycle (draft → approve →
+immutable → new draft → supersede, discard, export, replay checks,
+suggestions). The MCP server/client pair
 (`companion/mcp_server/`, `companion/mcp_client.py`) was validated
 live rather than with unit tests — see the Stage 3 section of
 `ARCHITECTURE.md` for the specific attacks (path traversal, absolute
@@ -90,12 +101,13 @@ the real running server.
 ## Project layout
 
 ```
-ARCHITECTURE.md             Stages 1-3: boundary, data flow, permissions, threat model
+ARCHITECTURE.md             Stages 1-4: boundary, data flow, permissions, threat model
 companion/
   app.py                     HTTP server — the only network entry point
   providers.py                ModelProvider interface; OllamaProvider implements it
   propose.py                  prompt building + strict response validation (page + file)
-  storage.py                  SQLite: audit log + file grants
+  storage.py                  SQLite: audit log + file grants + skills/versions
+  skills.py                   pure skill logic: validation, draft seeding, replay checks, suggestions
   file_dialog.py               native OS folder picker (Stage 3)
   mcp_client.py                companion acts as the MCP client (Stage 3)
   mcp_server/filesystem_server.py   the one MCP server: scoped list_files/read_file (Stage 3)
@@ -115,8 +127,10 @@ tests/                         pytest, no live Ollama/mcp needed
   OS sandbox — the companion process already has the user's own
   filesystem permissions. See the "Honesty check" in `ARCHITECTURE.md`'s
   Stage 3 section.
-- No skill learning, no cloud model fallback, no speech input — Stages
-  4-6 of the original brief, not started.
+- A skill is one templated ask, not a multi-step macro; its only
+  success check is the expected action type (no semantic check of the
+  answer). No cloud model fallback, no speech input — Stages 5-6 of the
+  original brief, not started.
 - The companion's session token is a soft defense, not a security
   boundary against another process run by the same user — see Threat
   model #2 in `ARCHITECTURE.md`.

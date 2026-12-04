@@ -1,9 +1,9 @@
-# Architecture & Threat Model — Stages 1-3
+# Architecture & Threat Model — Stages 1-4
 
-Scope: this covers the Stage 2 vertical slice and the Stage 3 file/MCP
-addition actually built in this repo (`companion/` + `extension/`), not
-the full 6-stage brief. Stage 4 (skills) and beyond get their own notes
-when/if they're built — see "Go/no-go" at the end.
+Scope: this covers the Stage 2 vertical slice, the Stage 3 file/MCP addition, and the
+Stage 4 skills layer actually built in this repo (`companion/` +
+`extension/`), not the full 6-stage brief. Stages 5-6 get their own
+notes when/if they're built — see "Go/no-go" at the end.
 
 **Note on how Stage 3 started:** the Stage 2 note below originally set
 a checkpoint — don't start Stage 3 until Stage 2 saw real, repeated,
@@ -155,6 +155,47 @@ multi-user machine, or genuinely untrusted automation), it needs real
 OS-level sandboxing (containers, a restricted user account), not
 another layer of in-app checks.
 
+## Stage 4: skills (capture, review, version, replay)
+
+A skill is **data, not code**: a goal template, which context it needs
+(page and/or file), and the action type the result must have. It cannot
+contain or reference anything outside the two whitelisted actions, so a
+saved skill can't widen what the system is able to do — only repeat it.
+
+- **Capture** (`POST /skills/capture`): "Save as skill…" after a run
+  creates a *draft* seeded only from the user's own goal and the run's
+  shape (page used? file used? action type). Page and file text are never
+  copied into a skill — they're untrusted, and saving them would turn an
+  injection into a persistent prompt.
+- **Review & approve**: nothing is replayable until a human edits and
+  approves the draft in the side panel. Declining a first draft deletes
+  the skill, leaving nothing behind.
+- **Versioning** (`skill_versions`): approved versions are immutable
+  (`update_draft` refuses anything but drafts). Editing makes a new draft
+  version; the old approved version stays active until the new one is
+  approved, then becomes `superseded`. Only one open draft per skill.
+- **Replay** goes through the *same* `/propose` path (`skill_version_id`):
+  only the currently approved version is accepted, the saved goal
+  template replaces any client-supplied goal, required page/file inputs
+  are checked first, and the result passes the same action-type validator
+  and the same Copy/Fill approval clicks. A result whose action type
+  doesn't match the skill's expected type is rejected and the run is
+  logged as `failed`. Runs record `skill_ref` (`<skill_id>:v<version>`),
+  shown in the activity log.
+- **Retrieval**: plain keyword overlap against approved skills' name,
+  purpose and trigger words (`skills.suggest`) — no embeddings, no
+  fine-tuning. Suggestions are offered as buttons; never auto-run.
+- **Local storage / export**: SQLite tables `skills` and `skill_versions`
+  in the same local DB; `GET /skills/<id>/export` returns all versions as
+  JSON. Nothing leaves the machine.
+
+Honest limits: a skill is one templated ask, not a multi-step
+automation — there is no step list because the system only has one
+action per run, and inventing a macro format ahead of a second real
+action type would be speculative. "Success checks" are limited to the
+expected action type plus required inputs; there is no semantic check of
+the answer's content.
+
 ## Permissions (least privilege, with one documented exception)
 
 `manifest.json` requests `activeTab`, `scripting`, `sidePanel`, and
@@ -237,12 +278,13 @@ focused field"), implemented directly, not abstracted prematurely.
 
 ## Go/no-go checkpoint (per the build plan)
 
-Stage 3 shipped ahead of its own checkpoint (see the note at the top of
-this file) — so the real checkpoint now sits in front of **Stage 4**
-(skill capture/versioning) instead: don't start it until Stage 2 *and*
-Stage 3's file/MCP addition have both seen real, unprompted, repeated
-personal use, not just the guided testing and live attack-simulation
-that validated them so far. If that doesn't happen, this architecture
-note and the working Stage 1-3 slice are still a complete, useful
-artifact on their own (reference + teaching material), and the rest of
-the brief stays parked.
+Stages 3 and 4 both shipped ahead of the checkpoints set for them (see
+the note at the top of this file) — the user asked to proceed, and that
+overrides a recommendation. Stated plainly: Stage 4's gate (real,
+unprompted, repeated use of Stages 2-3) was not met; Stage 4 was
+validated by unit tests (`tests/test_skills.py`) and a live API
+lifecycle test, not by sustained use. The real checkpoint now sits in
+front of **Stage 5** (cloud providers): don't start it until skills have
+been used for real — if no skill ever gets saved and re-run, that's the
+signal that skills weren't needed. The Stage 1-4 slice is a complete,
+useful artifact on its own.

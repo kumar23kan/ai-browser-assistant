@@ -18,6 +18,16 @@ Endpoints (all served on 127.0.0.1 only — never 0.0.0.0):
   GET  /files/grants                 -> list currently active grants
   POST /files/grants/revoke          -> body {"id": N} -> revoke a grant
   GET  /files/grants/<id>/files      -> list readable files under that grant (via the MCP server)
+  GET  /skills                       -> saved skills with their active (approved) version and any open draft
+  GET  /skills/<id>/export           -> a skill and all its versions as JSON
+  POST /skills/capture               -> {"run_id"} -> new DRAFT skill seeded from that run (not replayable yet)
+  POST /skills/update                -> {"version_id", "name"?, ...fields} -> edit a draft
+  POST /skills/approve               -> {"version_id"} -> draft becomes the active, immutable version
+  POST /skills/new-draft             -> {"skill_id"} -> copy latest version into an editable draft
+  POST /skills/discard               -> {"version_id"} -> drop a draft
+  POST /skills/delete                -> {"skill_id"}
+  POST /skills/suggest               -> {"goal"} -> approved skills matching the typed goal
+  (POST /propose also accepts "skill_version_id" to replay an approved skill — same validator, same approval clicks)
 
 Auth: a random token is generated at process start and handed to the
 extension via /pair. Every endpoint below /pair requires it in the
@@ -31,11 +41,13 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from propose import build_prompt, parse_model_response, ProposalError
 from providers import OllamaProvider, ProviderError, is_ollama_reachable
+import skills
 import storage
 
 try:
@@ -55,6 +67,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 GRANT_FILES_RE = re.compile(r"^/files/grants/(\d+)/files$")
+SKILL_EXPORT_RE = re.compile(r"^/skills/(\d+)/export$")
 
 SESSION_TOKEN = secrets.token_urlsafe(24)
 DB_CONN = storage.connect()
@@ -134,6 +147,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
                 return
             self._send_json(200, {"grants": storage.active_grants(DB_CONN)})
+        elif self.path == "/skills":
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            self._send_json(200, {"skills": storage.list_skills(DB_CONN)})
+        elif SKILL_EXPORT_RE.match(self.path):
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            exported = storage.export_skill(DB_CONN, int(SKILL_EXPORT_RE.match(self.path).group(1)))
+            if exported is None:
+                self._send_json(404, {"error": "no such skill"})
+            else:
+                self._send_json(200, exported)
         elif GRANT_FILES_RE.match(self.path):
             if not self._require_token():
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
@@ -160,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_grant_folder()
         elif self.path == "/files/grants/revoke":
             self._handle_revoke_grant(body)
+        elif self.path.startswith("/skills/"):
+            self._handle_skills_post(self.path, body)
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -174,6 +203,24 @@ class Handler(BaseHTTPRequestHandler):
         page_text = body.get("page_text") or ""
         file_grant_id = body.get("file_grant_id")
         file_relative_path = body.get("file_relative_path")
+
+        # Replay: the saved goal template replaces whatever goal the client
+        # sent, and only an *approved* version is accepted — never a draft.
+        skill = None
+        skill_ref = None
+        if body.get("skill_version_id") is not None:
+            skill = storage.get_approved_version(DB_CONN, body["skill_version_id"]) \
+                if isinstance(body["skill_version_id"], int) else None
+            if skill is None:
+                self._send_json(400, {"error": "no approved skill version with that id"})
+                return
+            problem = skills.check_replay_inputs(
+                skill, page_text, file_grant_id is not None and bool(file_relative_path))
+            if problem:
+                self._send_json(400, {"error": problem})
+                return
+            goal = skill["goal_template"]
+            skill_ref = f"{skill['skill_id']}:v{skill['version']}"
         if not goal:
             self._send_json(400, {"error": "goal is required"})
             return
@@ -213,8 +260,14 @@ class Handler(BaseHTTPRequestHandler):
             DB_CONN, proposal.id, goal, PROVIDER.model, page_url,
             proposal.action_type,
             {"text": proposal.text, "reasoning": proposal.reasoning, "field_hint": proposal.field_hint},
-            file_ref=file_ref,
+            file_ref=file_ref, skill_ref=skill_ref,
         )
+        if skill is not None:
+            problem = skills.check_expected_action(skill, proposal.action_type)
+            if problem:
+                storage.update_status(DB_CONN, proposal.id, "failed", problem)
+                self._send_json(422, {"error": problem})
+                return
         self._send_json(200, {
             "id": proposal.id,
             "action_type": proposal.action_type,
@@ -239,6 +292,55 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"no run with id {run_id!r}"})
             return
         self._send_json(200, {"ok": True})
+
+    # ---- Stage 4: skills ---------------------------------------------------
+    def _handle_skills_post(self, path: str, body: dict) -> None:
+        if not self._require_token():
+            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+            return
+        try:
+            if path == "/skills/capture":
+                run = storage.get_run(DB_CONN, body.get("run_id") or "")
+                if run is None:
+                    self._send_json(404, {"error": "no such run"})
+                    return
+                name, fields = skills.draft_from_run(run)
+                skill_id, version_id = storage.create_skill_draft(DB_CONN, name, fields)
+                self._send_json(200, {"skill_id": skill_id, "version_id": version_id})
+            elif path == "/skills/update":
+                fields = skills.clean_fields(body)
+                name = skills.clean_name(body["name"]) if body.get("name") else None
+                ok = storage.update_draft(DB_CONN, body.get("version_id"), fields, name)
+                self._send_skill_result(ok, "only an existing draft can be edited")
+            elif path == "/skills/approve":
+                self._send_skill_result(storage.approve_version(DB_CONN, body.get("version_id")),
+                                        "only an existing draft can be approved")
+            elif path == "/skills/discard":
+                self._send_skill_result(storage.discard_draft(DB_CONN, body.get("version_id")),
+                                        "only an existing draft can be discarded")
+            elif path == "/skills/new-draft":
+                vid = storage.new_draft(DB_CONN, body.get("skill_id"))
+                if vid is None:
+                    self._send_json(409, {"error": "skill not found or it already has an open draft"})
+                else:
+                    self._send_json(200, {"version_id": vid})
+            elif path == "/skills/delete":
+                self._send_skill_result(storage.delete_skill(DB_CONN, body.get("skill_id")), "no such skill")
+            elif path == "/skills/suggest":
+                approved = [sk["active"] for sk in storage.list_skills(DB_CONN) if sk["active"]]
+                matches = skills.suggest(str(body.get("goal") or ""), approved)
+                self._send_json(200, {"suggestions": [
+                    {"version_id": v["id"], "name": v["name"], "purpose": v["purpose"]} for v in matches]})
+            else:
+                self._send_json(404, {"error": "not found"})
+        except (ValueError, TypeError, sqlite3.InterfaceError) as exc:
+            self._send_json(400, {"error": f"bad request: {exc}"})
+
+    def _send_skill_result(self, ok: bool, failure: str) -> None:
+        if ok:
+            self._send_json(200, {"ok": True})
+        else:
+            self._send_json(409, {"error": failure})
 
     # ---- Stage 3: file grants + MCP ------------------------------------
     def _require_files_available(self) -> bool:

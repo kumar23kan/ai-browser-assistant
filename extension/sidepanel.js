@@ -1,4 +1,4 @@
-// Stage 2 vertical slice. Every network/DOM-writing step here is a
+// Stage 2 vertical slice (+ Stage 3 files, Stage 4 skills). Every network/DOM-writing step here is a
 // direct response to one specific button click — there is no code path
 // that chains "read" -> "ask" -> "fill" without the user clicking each
 // one. See ARCHITECTURE.md for the full data-flow/threat-model writeup.
@@ -61,6 +61,7 @@ async function connectToCompanion() {
     statusPill.textContent = health.ollama ? "connected" : "connected (Ollama not running)";
     statusPill.className = health.ollama ? "pill ok" : "pill bad";
     await refreshGrants();
+    await refreshSkills();
   } catch (err) {
     statusPill.textContent = "not reachable — run: python3 companion/app.py";
     statusPill.className = "pill bad";
@@ -176,58 +177,244 @@ el("read-btn").addEventListener("click", async () => {
   }
 });
 
-el("ask-btn").addEventListener("click", async () => {
-  const goal = el("goal").value.trim();
-  const resultSection = el("result-section");
-  const resultMeta = el("result-meta");
-  const resultText = el("result-text");
-  if (!goal) {
-    resultSection.style.display = "block";
-    resultMeta.textContent = "";
-    resultText.textContent = "Type a goal first.";
-    el("copy-btn").style.display = "none";
-    el("fill-btn").style.display = "none";
-    el("fill-hint").style.display = "none";
-    return;
-  }
-
-  resultSection.style.display = "block";
-  resultMeta.textContent = "Asking the local model…";
-  resultText.textContent = "";
+function resetResultUI() {
+  el("result-section").style.display = "block";
+  el("result-meta").textContent = "";
+  el("result-text").textContent = "";
   el("copy-btn").style.display = "none";
   el("fill-btn").style.display = "none";
   el("fill-hint").style.display = "none";
+  el("save-skill-btn").style.display = "none";
   el("action-outcome").textContent = "";
+}
 
+async function runPropose(extra) {
+  resetResultUI();
+  el("result-meta").textContent = "Asking the local model…";
   try {
     const proposal = await companionFetch("/propose", {
       method: "POST",
-      body: JSON.stringify({
-        goal,
+      body: JSON.stringify(Object.assign({
         page_url: lastPageContext ? lastPageContext.url : null,
         page_text: lastPageContext ? lastPageContext.text : "",
         file_grant_id: selectedFile ? selectedFile.grantId : null,
         file_relative_path: selectedFile ? selectedFile.relativePath : null,
-      }),
+      }, extra)),
     });
     lastProposalId = proposal.id;
     lastProposalText = proposal.text;
 
-    resultMeta.textContent = `[${proposal.action_type}]` + (proposal.field_hint ? ` for: ${proposal.field_hint}` : "") +
+    el("result-meta").textContent = `[${proposal.action_type}]` + (proposal.field_hint ? ` for: ${proposal.field_hint}` : "") +
       (proposal.reasoning ? ` — ${proposal.reasoning}` : "");
-    resultText.textContent = proposal.text;
+    el("result-text").textContent = proposal.text;
 
+    el("copy-btn").style.display = "inline-block";
     if (proposal.action_type === "draft_fill") {
-      el("copy-btn").style.display = "inline-block";
       el("fill-btn").style.display = "inline-block";
       el("fill-hint").style.display = "block";
-    } else {
-      el("copy-btn").style.display = "inline-block"; // still fine to copy an "answer"
     }
+    if (!extra.skill_version_id) el("save-skill-btn").style.display = "inline-block";
   } catch (err) {
-    resultMeta.textContent = "";
-    resultText.textContent = `Error: ${err.message}`;
+    el("result-meta").textContent = "";
+    el("result-text").textContent = `Error: ${err.message}`;
   }
+}
+
+el("ask-btn").addEventListener("click", async () => {
+  const goal = el("goal").value.trim();
+  if (!goal) {
+    resetResultUI();
+    el("result-text").textContent = "Type a goal first.";
+    return;
+  }
+  await runPropose({ goal });
+});
+
+// ---- Stage 4: skills -----------------------------------------------------
+// A skill is saved data (a goal template + what context it needs + the
+// action type the result must have). "Run" replays it through the exact
+// same /propose validator and the same Copy/Fill approval clicks; nothing
+// here can reach the page or a file without those clicks.
+function textEl(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function button(label, onClick, className) {
+  const b = textEl("button", label, className);
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function refreshSkills() {
+  const listEl = el("skills-list");
+  let skills;
+  try {
+    ({ skills } = await companionFetch("/skills"));
+  } catch (err) {
+    listEl.textContent = `Could not load skills: ${err.message}`;
+    return;
+  }
+  if (skills.length === 0) {
+    listEl.textContent = 'No skills yet. Ask something, then use "Save as skill…".';
+    return;
+  }
+  listEl.innerHTML = "";
+  for (const skill of skills) {
+    const box = document.createElement("div");
+    box.className = "skill";
+    const active = skill.active;
+    box.appendChild(textEl("div", skill.name, "skill-name"));
+    const needs = active ? [active.needs_page && "page", active.needs_file && "file"].filter(Boolean).join(" + ") : "";
+    box.appendChild(textEl("div",
+      active ? `v${active.version} approved · expects ${active.expected_action_type || "any"}${needs ? " · needs " + needs : ""}`
+             : "No approved version yet — not runnable.", "muted"));
+    if (skill.draft) box.appendChild(textEl("div", `Draft v${skill.draft.version} awaiting your review`, "muted"));
+    const row = document.createElement("div");
+    row.className = "row";
+    if (active) row.appendChild(button("Run", () => runPropose({ skill_version_id: active.id }), "primary"));
+    if (skill.draft) {
+      row.appendChild(button("Review draft", () => openEditor(skill.draft)));
+    } else {
+      row.appendChild(button("Edit…", async () => {
+        try {
+          const { version_id } = await companionFetch("/skills/new-draft", { method: "POST", body: JSON.stringify({ skill_id: skill.id }) });
+          const refreshed = (await companionFetch("/skills")).skills.find((s) => s.id === skill.id);
+          openEditor(refreshed.draft || { id: version_id });
+        } catch (err) { listEl.prepend(textEl("div", `Error: ${err.message}`, "muted")); }
+      }));
+    }
+    row.appendChild(button("Export", async () => {
+      const data = await companionFetch(`/skills/${skill.id}/export`);
+      await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+      row.appendChild(textEl("span", "Copied JSON to clipboard.", "muted"));
+    }));
+    row.appendChild(button("Delete", async () => {
+      await companionFetch("/skills/delete", { method: "POST", body: JSON.stringify({ skill_id: skill.id }) });
+      await refreshSkills();
+    }, "danger"));
+    box.appendChild(row);
+    listEl.appendChild(box);
+  }
+}
+
+function openEditor(version) {
+  const ed = el("skill-editor");
+  ed.style.display = "block";
+  ed.innerHTML = "";
+  const field = (label, id, value, multiline) => {
+    const wrap = document.createElement("label");
+    wrap.className = "muted";
+    wrap.textContent = label;
+    const input = document.createElement(multiline ? "textarea" : "input");
+    if (!multiline) input.type = "text";
+    input.id = id;
+    input.value = value || "";
+    wrap.appendChild(input);
+    ed.appendChild(wrap);
+  };
+  ed.appendChild(textEl("div", `Review draft v${version.version || ""} — nothing is replayable until you approve it.`, "muted"));
+  field("Name", "sk-name", version.name, false);
+  field("Purpose (what is this for?)", "sk-purpose", version.purpose, false);
+  field("Trigger words (used to suggest it)", "sk-trigger", version.trigger_text, false);
+  field("Goal sent to the model on every run", "sk-goal", version.goal_template, true);
+  field("Extra checks / notes for yourself", "sk-checks", version.checks, false);
+
+  const mkCheck = (id, label, checked) => {
+    const w = document.createElement("label");
+    w.className = "check muted";
+    const c = document.createElement("input");
+    c.type = "checkbox"; c.id = id; c.checked = !!checked;
+    w.appendChild(c); w.appendChild(document.createTextNode(label));
+    return w;
+  };
+  const checks = document.createElement("div");
+  checks.appendChild(mkCheck("sk-needs-page", "needs a page read", version.needs_page));
+  checks.appendChild(mkCheck("sk-needs-file", "needs a file", version.needs_file));
+  ed.appendChild(checks);
+
+  const sel = document.createElement("select");
+  sel.id = "sk-expected";
+  for (const [val, label] of [["", "any result"], ["answer", "must be an answer"], ["draft_fill", "must be a draft to fill"]]) {
+    const o = document.createElement("option");
+    o.value = val; o.textContent = `Expected: ${label}`;
+    if ((version.expected_action_type || "") === val) o.selected = true;
+    sel.appendChild(o);
+  }
+  ed.appendChild(sel);
+
+  const status = textEl("div", "", "muted");
+  const collect = () => ({
+    version_id: version.id,
+    name: el("sk-name").value,
+    purpose: el("sk-purpose").value,
+    trigger_text: el("sk-trigger").value,
+    goal_template: el("sk-goal").value,
+    checks: el("sk-checks").value,
+    needs_page: el("sk-needs-page").checked,
+    needs_file: el("sk-needs-file").checked,
+    expected_action_type: el("sk-expected").value || null,
+  });
+  const post = (path, body) => companionFetch(path, { method: "POST", body: JSON.stringify(body) });
+  const closeEditor = async () => { ed.style.display = "none"; ed.innerHTML = ""; await refreshSkills(); };
+
+  const row = document.createElement("div");
+  row.className = "row";
+  row.appendChild(button("Save draft", async () => {
+    try { await post("/skills/update", collect()); status.textContent = "Draft saved."; await refreshSkills(); }
+    catch (err) { status.textContent = `Error: ${err.message}`; }
+  }));
+  row.appendChild(button("Approve", async () => {
+    try { const body = collect(); await post("/skills/update", body); await post("/skills/approve", { version_id: version.id }); await closeEditor(); }
+    catch (err) { status.textContent = `Error: ${err.message}`; }
+  }, "primary"));
+  row.appendChild(button("Discard draft", async () => {
+    try { await post("/skills/discard", { version_id: version.id }); await closeEditor(); }
+    catch (err) { status.textContent = `Error: ${err.message}`; }
+  }, "danger"));
+  row.appendChild(button("Close", () => { ed.style.display = "none"; ed.innerHTML = ""; }));
+  ed.appendChild(row);
+  ed.appendChild(status);
+}
+
+el("save-skill-btn").addEventListener("click", async () => {
+  if (!lastProposalId) return;
+  try {
+    const { version_id } = await companionFetch("/skills/capture", { method: "POST", body: JSON.stringify({ run_id: lastProposalId }) });
+    const skills = (await companionFetch("/skills")).skills;
+    const created = skills.map((s) => s.draft).find((d) => d && d.id === version_id);
+    openEditor(created);
+    await refreshSkills();
+    el("action-outcome").textContent = "Draft skill created below — review it, then Approve.";
+  } catch (err) {
+    el("action-outcome").textContent = `Error: ${err.message}`;
+  }
+});
+
+let suggestTimer = null;
+el("goal").addEventListener("input", () => {
+  clearTimeout(suggestTimer);
+  suggestTimer = setTimeout(async () => {
+    const box = el("suggestions");
+    const goal = el("goal").value.trim();
+    if (!companionToken || goal.length < 4) { box.style.display = "none"; return; }
+    try {
+      const { suggestions } = await companionFetch("/skills/suggest", { method: "POST", body: JSON.stringify({ goal }) });
+      if (suggestions.length === 0) { box.style.display = "none"; return; }
+      box.innerHTML = "";
+      box.appendChild(textEl("div", "Matching saved skills:", "muted"));
+      for (const sug of suggestions) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.appendChild(textEl("span", sug.name));
+        row.appendChild(button("Run", () => runPropose({ skill_version_id: sug.version_id }), "primary"));
+        box.appendChild(row);
+      }
+      box.style.display = "block";
+    } catch (err) { box.style.display = "none"; }
+  }, 400);
 });
 
 el("copy-btn").addEventListener("click", async () => {
@@ -282,7 +469,8 @@ el("toggle-log-btn").addEventListener("click", async () => {
       const li = document.createElement("li");
       if (ev.kind === "run") {
         const file = ev.file_ref ? ` · file: ${ev.file_ref.slice(ev.file_ref.indexOf(":") + 1)}` : "";
-        li.textContent = `[${ev.status}] ${ev.action_type || "?"} — "${ev.goal}"${file} (${ev.at})`;
+        const skill = ev.skill_ref ? ` · skill ${ev.skill_ref}` : "";
+        li.textContent = `[${ev.status}] ${ev.action_type || "?"} — "${ev.goal}"${file}${skill} (${ev.at})`;
       } else {
         const verb = ev.kind === "grant" ? "folder allowed" : "folder revoked";
         li.textContent = `[${verb}] ${ev.path} (${ev.at})`;

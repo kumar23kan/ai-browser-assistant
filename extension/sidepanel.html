@@ -22,6 +22,12 @@
   .page-preview { max-height: 70px; overflow-y: auto; background: #f6f6f6; border: 1px solid #e5e5e5; border-radius: 4px; padding: 6px; font-size: 11px; white-space: pre-wrap; }
   .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .proposal-text { white-space: pre-wrap; background: #f6f6f6; border: 1px solid #e5e5e5; border-radius: 4px; padding: 8px; margin: 6px 0; }
+  .skill { border-top: 1px dashed #ddd; padding: 6px 0; }
+  .skill:first-child { border-top: none; }
+  .skill-name { font-weight: 600; }
+  .editor label { display: block; margin-top: 6px; }
+  .editor .check { display: inline-flex; align-items: center; gap: 4px; margin-right: 10px; }
+  .suggest { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 6px; margin-top: 6px; }
   ul#log { list-style: none; margin: 0; padding: 0; font-size: 11px; max-height: 110px; overflow-y: auto; }
   ul#log li { padding: 3px 0; border-bottom: 1px dashed #eee; }
 </style>
@@ -59,6 +65,16 @@
     <div class="row">
       <button id="ask-btn" class="primary">Ask</button>
     </div>
+    <div id="suggestions" class="suggest" style="display:none;"></div>
+  </section>
+
+  <section>
+    <div class="row" style="margin-top:0; align-items:center;">
+      <strong>Skills</strong>
+      <span class="muted">saved, reviewed recipes — running one still needs your Approve click</span>
+    </div>
+    <div id="skill-editor" class="editor" style="display:none;"></div>
+    <div id="skills-list" class="muted">No skills yet. Ask something, then use "Save as skill…".</div>
   </section>
 
   <section id="result-section" style="display:none;">
@@ -68,6 +84,7 @@
     <div class="row">
       <button id="copy-btn" style="display:none;">Copy to clipboard</button>
       <button id="fill-btn" class="primary" style="display:none;">Fill focused field</button>
+      <button id="save-skill-btn">Save as skill…</button>
       <button id="reject-btn" class="danger">Reject / dismiss</button>
     </div>
     <div id="action-outcome" class="muted" style="margin-top:6px;"></div>
