@@ -101,10 +101,25 @@ chmod 600 companion/secrets.env      # the companion warns if it is wider
 |---|---|
 | `ANTHROPIC_API_KEY` | enables the `claude` provider (`ANTHROPIC_MODEL` optional) |
 | `OPENAI_COMPAT_API_KEY`, `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_MODEL` | any `/chat/completions` server (OpenAI, Gemini's compatible endpoint, LM Studio…) |
+| `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS` | local model name and request timeout |
+| `OLLAMA_BASE_URL`, `TRUSTED_LOCAL_HOSTS` | run Ollama on a LAN GPU server you own (see below) |
 
 Real environment variables override the file. Restart the companion after
 changing keys. A loopback `OPENAI_COMPAT_BASE_URL` (e.g. LM Studio) is
 treated as local: no preview, key optional.
+
+**Trusted LAN host:** set `OLLAMA_BASE_URL=http://<host>:11434` and put that
+exact host/IP in `TRUSTED_LOCAL_HOSTS` (comma-separated; no wildcards or
+ranges). It then behaves like local Ollama — no preview, no key — but is
+honest about it: the prompt *does* leave this machine, over unencrypted HTTP,
+so the activity log marks it off-machine and the companion prints a notice at
+startup. An untrusted remote `OLLAMA_BASE_URL` is ignored (with a warning) and
+localhost is used instead. Only list hosts and networks you control.
+
+**Structured output:** local Ollama requests are constrained to the
+proposal JSON schema, so small models stop returning malformed or
+off-whitelist responses. This is a reliability aid only; the strict validator
+still checks every response.
 
 **Privacy behavior:** nothing goes to a cloud provider unless you click
 *Retry with cloud…* → review the preview → *Send*; no automatic fallback.

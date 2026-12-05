@@ -325,6 +325,20 @@ true in practice.
    home directory) because the picker doesn't warn them. Worth a
    clearer confirmation step if this gets used for real, not yet built.
 
+## Trusted LAN host and structured output
+
+`is_remote` means the prompt leaves this machine at all; `is_cloud` means it
+needs the preview gate (remote AND host not in `TRUSTED_LOCAL_HOSTS`). The
+audit `off_machine` flag follows `is_remote`, so a send to a trusted LAN
+server is still recorded as off-machine. Trust is exact-match only; an
+untrusted `OLLAMA_BASE_URL` is dropped at startup because Ollama is the
+no-preview default and must not silently go off-box. Traffic to a LAN host is
+plain HTTP — anyone on that network path can read it.
+
+Ollama requests pass `RESPONSE_SCHEMA` (JSON schema with the action_type enum)
+as `format`, falling back to `"json"` on HTTP 400 for older servers. The
+schema is not a trust boundary: `parse_model_response` remains the validator.
+
 ## Provider / tool interfaces (typed, stubbed for later stages)
 
 `companion/providers.py` defines a `ModelProvider` protocol

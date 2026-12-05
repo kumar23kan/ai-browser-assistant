@@ -49,7 +49,7 @@ import sqlite3
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from propose import build_prompt, parse_model_response, ProposalError
+from propose import build_prompt, parse_model_response, ProposalError, RESPONSE_SCHEMA
 from providers import ProviderError, build_registry, is_configured, load_secrets_file, is_ollama_reachable, provider_status
 import egress
 import skills
@@ -141,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "origin not allowed"})
             return
         if self.path == "/health":
-            self._send_json(200, {"status": "ok", "ollama": is_ollama_reachable()})
+            self._send_json(200, {"status": "ok", "ollama": is_ollama_reachable(REGISTRY["ollama"].tags_url)})
         elif self.path == "/pair":
             self._send_json(200, {"token": SESSION_TOKEN})
         elif self.path == "/providers":
@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         if ctx is None:
             return
         try:
-            raw = provider.generate(ctx["prompt"])
+            raw = provider.generate(ctx["prompt"], schema=RESPONSE_SCHEMA)
             proposal = parse_model_response(raw)
         except (ProviderError, ProposalError) as exc:
             self._send_json(502, {"error": str(exc)})
@@ -376,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(409, {"error": "That skill version is no longer approved — preview again."})
                 return
         try:
-            raw = provider.generate(preview.prompt)
+            raw = provider.generate(preview.prompt, schema=RESPONSE_SCHEMA)
         except ProviderError as exc:
             self._record_failed_send(provider, ctx, f"Provider error: {exc}")
             self._send_json(502, {"error": str(exc)})
@@ -406,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
             proposal.action_type,
             {"text": proposal.text, "reasoning": proposal.reasoning, "field_hint": proposal.field_hint},
             file_ref=file_ref, skill_ref=skill_ref,
-            provider=provider.name, off_machine=provider.is_cloud,
+            provider=provider.name, off_machine=provider.is_remote,
         )
         if skill is not None:
             problem = skills.check_expected_action(skill, proposal.action_type)
@@ -421,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             "field_hint": proposal.field_hint,
             "reasoning": proposal.reasoning,
             "provider": provider.name,
-            "off_machine": provider.is_cloud,
+            "off_machine": provider.is_remote,
         })
 
     def _handle_log(self, body: dict) -> None:
@@ -565,8 +565,14 @@ def main() -> None:
     _, secrets_warning = load_secrets_file()
     if secrets_warning:
         print(f"WARNING: {secrets_warning}")
-    if not is_ollama_reachable():
-        print("WARNING: Ollama not reachable at http://localhost:11434 — start it with `ollama serve`.")
+    ollama = REGISTRY["ollama"]
+    if ollama.config_warning:
+        print(f"WARNING: {ollama.config_warning}")
+    if ollama.is_remote:
+        print(f"NOTE: Ollama is on trusted host {ollama.destination} — prompts leave this machine "
+              "(unencrypted HTTP unless you front it with TLS) and are logged as off-machine.")
+    if not is_ollama_reachable(ollama.tags_url):
+        print(f"WARNING: Ollama not reachable at {ollama.base_url} — start it with `ollama serve`.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

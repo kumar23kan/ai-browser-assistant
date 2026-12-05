@@ -22,6 +22,21 @@ MAX_FILE_CHARS = 6000  # same budget as page text — see build_prompt
 ALLOWED_ACTION_TYPES = {"answer", "draft_fill"}
 
 
+# Passed to providers that can constrain generation (Ollama), so a small
+# model can't return malformed JSON or an action_type outside the whitelist.
+# It is a reliability aid only: parse_model_response below still validates.
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action_type": {"type": "string", "enum": sorted(ALLOWED_ACTION_TYPES)},
+        "text": {"type": "string"},
+        "field_hint": {"type": ["string", "null"]},
+        "reasoning": {"type": "string"},
+    },
+    "required": ["action_type", "text", "field_hint", "reasoning"],
+}
+
+
 class ProposalError(Exception):
     pass
 

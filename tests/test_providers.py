@@ -152,3 +152,93 @@ def test_peek_does_not_consume():
     p = store.create("claude", "x", {})
     assert store.peek(p.id, "claude") is p and store.peek(p.id, "claude") is p
     assert store.take(p.id, "claude") is p
+
+
+# --- trusted LAN host + structured output ---------------------------------
+
+def test_parse_trusted_hosts_exact_only_and_case_insensitive():
+    got = providers.parse_trusted_hosts(" 192.168.8.126, GPU.Lan ,10.0.0.0/8, *.corp, ")
+    assert got == frozenset({"192.168.8.126", "gpu.lan"})
+    assert providers.parse_trusted_hosts(None) == frozenset()
+
+
+def test_ollama_loopback_is_local_and_not_remote():
+    p = providers.OllamaProvider()
+    assert (p.is_remote, p.is_cloud) == (False, False)
+
+
+def test_ollama_trusted_lan_is_remote_but_not_cloud():
+    trusted = providers.parse_trusted_hosts("192.168.8.126")
+    p = providers.OllamaProvider(base_url="http://192.168.8.126:11434", trusted_hosts=trusted)
+    assert (p.is_remote, p.is_cloud) == (True, False)
+    assert p.tags_url == "http://192.168.8.126:11434/api/tags"
+
+
+def test_ollama_untrusted_host_is_cloud():
+    p = providers.OllamaProvider(base_url="http://203.0.113.5:11434")
+    assert (p.is_remote, p.is_cloud) == (True, True)
+
+
+def test_registry_ignores_untrusted_ollama_url_with_warning():
+    reg = providers.build_registry({"OLLAMA_BASE_URL": "http://203.0.113.5:11434"})
+    o = reg["ollama"]
+    assert o.base_url == providers.DEFAULT_OLLAMA_URL and not o.is_remote
+    assert "203.0.113.5" in o.config_warning
+
+
+def test_registry_uses_trusted_ollama_url_without_warning():
+    reg = providers.build_registry({
+        "OLLAMA_BASE_URL": "http://192.168.8.126:11434",
+        "TRUSTED_LOCAL_HOSTS": "192.168.8.126",
+        "OLLAMA_MODEL": "big:70b", "OLLAMA_TIMEOUT_SECONDS": "90",
+    })
+    o = reg["ollama"]
+    assert (o.is_remote, o.is_cloud, o.config_warning) == (True, False, None)
+    assert (o.model, o.timeout) == ("big:70b", 90)
+    assert next(r for r in providers.provider_status(reg) if r["name"] == "ollama")["is_remote"] is True
+
+
+def test_registry_bad_timeout_falls_back_to_default():
+    assert providers.build_registry({"OLLAMA_TIMEOUT_SECONDS": "abc"})["ollama"].timeout == 30
+
+
+def test_ollama_sends_schema_as_format(stub):
+    url, s = stub
+    s.reply = (200, {"response": "{}"})
+    schema = {"type": "object"}
+    out = providers.OllamaProvider(base_url=url).generate("P", schema=schema)
+    path, _, body = s.seen[0]
+    assert (path, out, body["format"]) == ("/api/generate", "{}", schema)
+
+
+def test_ollama_defaults_to_json_format_without_schema(stub):
+    url, s = stub
+    s.reply = (200, {"response": "{}"})
+    providers.OllamaProvider(base_url=url).generate("P")
+    assert s.seen[0][2]["format"] == "json"
+
+
+def test_ollama_falls_back_to_json_when_schema_rejected(stub):
+    url, s = stub
+    s.reply = (400, {"error": "invalid format"})
+    with pytest.raises(ProviderError, match="400"):
+        providers.OllamaProvider(base_url=url).generate("P", schema={"type": "object"})
+    # schema attempt, then the plain-json retry (also 400 here, so it errors)
+    assert [b["format"] for _, _, b in s.seen] == [{"type": "object"}, "json"]
+
+
+def test_response_schema_matches_validator_whitelist():
+    import propose
+    enum = propose.RESPONSE_SCHEMA["properties"]["action_type"]["enum"]
+    assert set(enum) == set(propose.ALLOWED_ACTION_TYPES)
+
+
+def test_ollama_read_timeout_is_a_provider_error():
+    import socket
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)  # accepts, never replies
+    try:
+        p = providers.OllamaProvider(base_url=f"http://127.0.0.1:{srv.getsockname()[1]}")
+        with pytest.raises(ProviderError, match="did not answer"):
+            p.generate("x", timeout=1)
+    finally:
+        srv.close()
