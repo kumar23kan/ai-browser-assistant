@@ -1,4 +1,4 @@
-# Architecture & Threat Model — Stages 1-4
+# Architecture & Threat Model — Stages 1-5
 
 Scope: this covers the Stage 2 vertical slice, the Stage 3 file/MCP addition, and the
 Stage 4 skills layer actually built in this repo (`companion/` +
@@ -196,6 +196,63 @@ action type would be speculative. "Success checks" are limited to the
 expected action type plus required inputs; there is no semantic check of
 the answer's content.
 
+## Stage 5: external providers and local-first escalation
+
+**Default stays local.** `/propose` with no `provider` (or `ollama`) behaves
+exactly as before. Nothing falls back to the cloud automatically — not on an
+Ollama error, not on a bad answer. The only route off the machine is the user
+clicking "Retry with cloud…".
+
+**Two-step egress.** `POST /propose/preview` builds the prompt and stores it
+server-side (`egress.PreviewStore`) without calling any model; the side panel
+shows that exact text, the destination host, the character count and the
+sources (page / file). `POST /propose` with a cloud `provider` then needs the
+`preview_id` and sends the *stored* prompt verbatim — it is never rebuilt, so
+what was shown is what leaves. A preview is single-use, bound to one provider,
+and expires after 5 minutes (max 20 pending).
+
+**Data minimisation.**
+- File contents are *not* sent unless the user ticks "Also send the contents of
+  <file>" for that send (a skill that needs a file is refused rather than run
+  without it). An unticked file isn't even read.
+- Prompt capped at 20,000 characters; model output capped at 1,024 tokens.
+- A heuristic scan (API-key shapes, private-key blocks, `password=`) adds
+  warnings to the preview; with warnings, Send is disabled until acknowledged and
+  the server enforces the acknowledgement too. It is a heuristic, not DLP: it
+  misses secrets in other shapes, and the preview text is the real safeguard.
+
+**Credentials.** API keys come only from environment variables or the
+gitignored `companion/secrets.env` (`ANTHROPIC_API_KEY`, `OPENAI_COMPAT_API_KEY`,
+plus optional `*_MODEL` / `*_BASE_URL`). They never reach the extension,
+SQLite, or git; `/providers` reports only name, model, destination and whether a
+key is configured; provider error messages don't include request headers. The
+companion warns if `secrets.env` is group/world readable. Plain-file storage is
+protected only by file permissions — an OS keychain would be stronger and is not
+implemented.
+
+**Providers.** `ClaudeProvider` (Anthropic Messages API) and
+`OpenAICompatProvider` (`/chat/completions`; OpenAI, Gemini's compatible
+endpoint, LM Studio, vLLM…), both plain `urllib`, no new dependencies. Claude is
+always treated as off-machine; an OpenAI-compatible provider is off-machine
+unless its base URL is loopback. To add a provider: implement `name`, `model`,
+`is_cloud`, `generate(prompt, timeout=...)`, raise `ProviderError` on failure,
+and register it in `providers.build_registry`.
+
+**Audit.** `runs` gained `provider` and `off_machine`; the activity log shows
+"SENT OFF-MACHINE to <provider>". A cloud request that fails (HTTP error, invalid
+JSON from the model) still gets a `failed` row, since the prompt was
+transmitted.
+
+**What does not change.** The model's reply goes through the same
+`parse_model_response` whitelist and the same Copy/Fill approval clicks. A cloud
+model has no more authority than the local one.
+
+**Residual risks.** The cloud provider sees whatever the preview shows, under
+its own retention terms. Page text is untrusted and may contain content you
+wouldn't want shared; the preview is where you catch that. Verified against a
+local stub server and unit tests only — not against the real Anthropic or OpenAI
+APIs, as no real key was used during development.
+
 ## Permissions (least privilege, with one documented exception)
 
 `manifest.json` requests `activeTab`, `scripting`, `sidePanel`, and
@@ -270,9 +327,9 @@ true in practice.
 
 ## Provider / tool interfaces (typed, stubbed for later stages)
 
-Stage 2 only wires up Ollama, but `companion/providers.py` defines a
-`ModelProvider` protocol (`generate(prompt, schema) -> dict`) so Claude
-/ OpenAI / Gemini providers (Stage 5) are additions, not rewrites. No
+`companion/providers.py` defines a `ModelProvider` protocol
+(`generate(prompt) -> str`); Ollama, Claude and an OpenAI-compatible provider
+implement it (see Stage 5). No
 tool registry exists yet — Stage 2 has exactly one tool ("fill the
 focused field"), implemented directly, not abstracted prematurely.
 
@@ -283,8 +340,8 @@ the note at the top of this file) — the user asked to proceed, and that
 overrides a recommendation. Stated plainly: Stage 4's gate (real,
 unprompted, repeated use of Stages 2-3) was not met; Stage 4 was
 validated by unit tests (`tests/test_skills.py`) and a live API
-lifecycle test, not by sustained use. The real checkpoint now sits in
-front of **Stage 5** (cloud providers): don't start it until skills have
-been used for real — if no skill ever gets saved and re-run, that's the
-signal that skills weren't needed. The Stage 1-4 slice is a complete,
-useful artifact on its own.
+lifecycle test, not by sustained use. Stage 5 was likewise built at the user's request, with its gate (real use of
+skills) also not met — it is covered by unit tests and a live stub-server test,
+not by real-world use. The real checkpoint now sits in front of **Stage 6**
+(speech): don't start it until the cloud path has been used for real. The
+Stage 1-5 slice is a complete, useful artifact on its own.

@@ -1,4 +1,4 @@
-# AI Browser Assistant — Stages 1-4
+# AI Browser Assistant — Stages 1-5
 
 Local-first browser assistant: a side-panel chat reads the current page
 only when you click a button, asks a local Ollama model, and only
@@ -9,9 +9,10 @@ path. See `AI_BROWSER_ASSISTANT_BUILD_BRIEF.md` for the full original
 brief and `ARCHITECTURE.md` for what's actually built here, why
 localhost HTTP was chosen over Native Messaging, the MCP/file-grant
 design, and the full threat model. Stage 4 adds reviewable, versioned
-skills (saved recipes for repeated asks). Cloud providers and speech
-(Stages 5-6) are not built yet; see the go/no-go checkpoint at the end
-of `ARCHITECTURE.md`.
+skills (saved recipes for repeated asks). Stage 5 adds optional external
+providers (Claude, any OpenAI-compatible API) behind a preview-and-confirm
+step; local Ollama stays the default. Speech (Stage 6) is not built; see the
+go/no-go checkpoint at the end of `ARCHITECTURE.md`.
 
 ## Requirements
 
@@ -75,9 +76,41 @@ of `ARCHITECTURE.md`.
   **Edit…** makes a new draft version — the approved one stays active
   until you approve the new one. **Export** copies the skill's full
   version history as JSON; **Delete** removes it.
+- After any ask (or if Ollama fails), **Retry with cloud…** appears if a
+  provider key is configured. It shows the exact prompt, destination and
+  size first; nothing is sent until you click **Send**. File contents are
+  excluded unless you tick the box for that send.
 - Click **Show recent activity** to see the local audit log (every
   propose/approve/reject and every file grant, timestamped, nothing
   sent off this machine).
+
+## External providers (optional)
+
+Off by default; the extension never sees keys. Copy the example file and
+fill in only what you use:
+
+```
+cp companion/secrets.env.example companion/secrets.env
+chmod 600 companion/secrets.env      # the companion warns if it is wider
+```
+
+| Variable | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY` | enables the `claude` provider (`ANTHROPIC_MODEL` optional) |
+| `OPENAI_COMPAT_API_KEY`, `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_MODEL` | any `/chat/completions` server (OpenAI, Gemini's compatible endpoint, LM Studio…) |
+
+Real environment variables override the file. Restart the companion after
+changing keys. A loopback `OPENAI_COMPAT_BASE_URL` (e.g. LM Studio) is
+treated as local: no preview, key optional.
+
+**Privacy behavior:** nothing goes to a cloud provider unless you click
+*Retry with cloud…* → review the preview → *Send*; no automatic fallback.
+The preview is the exact text sent (page text, goal, and file contents only
+if you opted in), capped at 20,000 characters, scanned for key-like strings.
+Every off-machine request, including failed ones, is marked in the activity
+log. The provider's own retention policy applies to whatever you send.
+
+**Adding a provider:** see the Stage 5 section of `ARCHITECTURE.md`.
 
 ## Tests
 
@@ -91,7 +124,8 @@ instructions), the action-type validator (rejects anything outside
 prompt-injection attempt), the audit-log read/write/status-transition
 logic, file-grant add/list/revoke, and the skill lifecycle (draft → approve →
 immutable → new draft → supersede, discard, export, replay checks,
-suggestions). The MCP server/client pair
+suggestions), the cloud providers (against a local stub HTTP server, no real
+API calls) and the preview/egress gate. The MCP server/client pair
 (`companion/mcp_server/`, `companion/mcp_client.py`) was validated
 live rather than with unit tests — see the Stage 3 section of
 `ARCHITECTURE.md` for the specific attacks (path traversal, absolute
@@ -101,10 +135,11 @@ the real running server.
 ## Project layout
 
 ```
-ARCHITECTURE.md             Stages 1-4: boundary, data flow, permissions, threat model
+ARCHITECTURE.md             Stages 1-5: boundary, data flow, permissions, threat model
 companion/
   app.py                     HTTP server — the only network entry point
-  providers.py                ModelProvider interface; OllamaProvider implements it
+  providers.py                ModelProvider interface; Ollama, Claude, OpenAI-compatible + registry
+  egress.py                   Stage 5: single-use cloud previews, secret scan, size cap
   propose.py                  prompt building + strict response validation (page + file)
   storage.py                  SQLite: audit log + file grants + skills/versions
   skills.py                   pure skill logic: validation, draft seeding, replay checks, suggestions
@@ -129,8 +164,11 @@ tests/                         pytest, no live Ollama/mcp needed
   Stage 3 section.
 - A skill is one templated ask, not a multi-step macro; its only
   success check is the expected action type (no semantic check of the
-  answer). No cloud model fallback, no speech input — Stages 5-6 of the
-  original brief, not started.
+  answer). No automatic cloud fallback (by design), no speech input —
+  Stage 6 of the original brief, not started.
+- Cloud providers were tested against a local stub and unit tests, not the
+  real Anthropic/OpenAI APIs. Keys live in a permission-protected plain
+  file, not an OS keychain. The secret scan is a heuristic.
 - The companion's session token is a soft defense, not a security
   boundary against another process run by the same user — see Threat
   model #2 in `ARCHITECTURE.md`.

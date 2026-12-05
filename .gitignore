@@ -4,3 +4,4 @@ companion/audit_log.sqlite3
 companion/.venv/
 .pytest_cache/
 ai-test/
+companion/secrets.env

@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS skill_versions (
 _MIGRATIONS = [
     "ALTER TABLE runs ADD COLUMN file_ref TEXT",
     "ALTER TABLE runs ADD COLUMN skill_ref TEXT",
+    "ALTER TABLE runs ADD COLUMN provider TEXT",
+    "ALTER TABLE runs ADD COLUMN off_machine INTEGER NOT NULL DEFAULT 0",
 ]
 
 
@@ -89,12 +91,14 @@ def connect(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 def record_proposal(conn: sqlite3.Connection, run_id: str, goal: str, model: str,
                      page_url: Optional[str], action_type: str, proposal: dict,
-                     file_ref: Optional[str] = None, skill_ref: Optional[str] = None) -> None:
+                     file_ref: Optional[str] = None, skill_ref: Optional[str] = None,
+                     provider: str = "ollama", off_machine: bool = False) -> None:
     now = datetime.datetime.now(datetime.UTC).isoformat()
     conn.execute(
-        "INSERT INTO runs (id, created_at, updated_at, goal, model, page_url, action_type, proposal_json, status, detail, file_ref, skill_ref) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', NULL, ?, ?)",
-        (run_id, now, now, goal, model, page_url, action_type, json.dumps(proposal), file_ref, skill_ref),
+        "INSERT INTO runs (id, created_at, updated_at, goal, model, page_url, action_type, proposal_json, status, detail, file_ref, skill_ref, provider, off_machine) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', NULL, ?, ?, ?, ?)",
+        (run_id, now, now, goal, model, page_url, action_type, json.dumps(proposal), file_ref, skill_ref,
+         provider, int(off_machine)),
     )
     conn.commit()
 
@@ -168,6 +172,8 @@ def recent_activity(conn: sqlite3.Connection, limit: int = 30) -> list[dict]:
             "kind": "run", "at": run["created_at"], "status": run["status"],
             "action_type": run["action_type"], "goal": run["goal"],
             "file_ref": run.get("file_ref"), "skill_ref": run.get("skill_ref"),
+            "provider": run.get("provider") or "ollama", "model": run["model"],
+            "off_machine": bool(run.get("off_machine")),
         })
     for row in conn.execute("SELECT * FROM file_grants ORDER BY id DESC LIMIT ?", (limit,)):
         grant = dict(row)

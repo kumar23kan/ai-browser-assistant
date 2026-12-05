@@ -1,4 +1,4 @@
-// Stage 2 vertical slice (+ Stage 3 files, Stage 4 skills). Every network/DOM-writing step here is a
+// Stage 2 vertical slice (+ Stage 3 files, Stage 4 skills, Stage 5 cloud retry). Every network/DOM-writing step here is a
 // direct response to one specific button click — there is no code path
 // that chains "read" -> "ask" -> "fill" without the user clicking each
 // one. See ARCHITECTURE.md for the full data-flow/threat-model writeup.
@@ -10,6 +10,8 @@ let lastPageContext = null;   // { title, url, text } or null
 let lastProposalId = null;
 let lastProposalText = null;
 let selectedFile = null;      // { grantId, relativePath } or null — Stage 3
+let lastExtra = null;         // goal / skill_version_id of the last ask, for "Retry with cloud…"
+let cloudProviders = [];      // configured providers that leave this machine (Stage 5)
 
 const el = (id) => document.getElementById(id);
 
@@ -62,6 +64,8 @@ async function connectToCompanion() {
     statusPill.className = health.ollama ? "pill ok" : "pill bad";
     await refreshGrants();
     await refreshSkills();
+    const { providers } = await companionFetch("/providers");
+    cloudProviders = providers.filter((p) => p.is_cloud && p.configured);
   } catch (err) {
     statusPill.textContent = "not reachable — run: python3 companion/app.py";
     statusPill.className = "pill bad";
@@ -185,39 +189,144 @@ function resetResultUI() {
   el("fill-btn").style.display = "none";
   el("fill-hint").style.display = "none";
   el("save-skill-btn").style.display = "none";
+  el("cloud-retry-btn").style.display = "none";
+  el("cloud-panel").style.display = "none";
   el("action-outcome").textContent = "";
+}
+
+function baseRequest() {
+  return {
+    page_url: lastPageContext ? lastPageContext.url : null,
+    page_text: lastPageContext ? lastPageContext.text : "",
+    file_grant_id: selectedFile ? selectedFile.grantId : null,
+    file_relative_path: selectedFile ? selectedFile.relativePath : null,
+  };
+}
+
+function showProposal(proposal, extra) {
+  lastProposalId = proposal.id;
+  lastProposalText = proposal.text;
+  const where = proposal.off_machine ? ` (answered by ${proposal.provider} — sent off this machine)` : "";
+  el("result-meta").textContent = `[${proposal.action_type}]` + (proposal.field_hint ? ` for: ${proposal.field_hint}` : "") +
+    (proposal.reasoning ? ` — ${proposal.reasoning}` : "") + where;
+  el("result-text").textContent = proposal.text;
+  el("copy-btn").style.display = "inline-block";
+  if (proposal.action_type === "draft_fill") {
+    el("fill-btn").style.display = "inline-block";
+    el("fill-hint").style.display = "block";
+  }
+  if (!extra.skill_version_id) el("save-skill-btn").style.display = "inline-block";
+}
+
+function offerCloudRetry() {
+  if (cloudProviders.length) el("cloud-retry-btn").style.display = "inline-block";
 }
 
 async function runPropose(extra) {
   resetResultUI();
+  lastExtra = extra;
   el("result-meta").textContent = "Asking the local model…";
   try {
     const proposal = await companionFetch("/propose", {
       method: "POST",
-      body: JSON.stringify(Object.assign({
-        page_url: lastPageContext ? lastPageContext.url : null,
-        page_text: lastPageContext ? lastPageContext.text : "",
-        file_grant_id: selectedFile ? selectedFile.grantId : null,
-        file_relative_path: selectedFile ? selectedFile.relativePath : null,
-      }, extra)),
+      body: JSON.stringify(Object.assign(baseRequest(), extra)),
     });
-    lastProposalId = proposal.id;
-    lastProposalText = proposal.text;
-
-    el("result-meta").textContent = `[${proposal.action_type}]` + (proposal.field_hint ? ` for: ${proposal.field_hint}` : "") +
-      (proposal.reasoning ? ` — ${proposal.reasoning}` : "");
-    el("result-text").textContent = proposal.text;
-
-    el("copy-btn").style.display = "inline-block";
-    if (proposal.action_type === "draft_fill") {
-      el("fill-btn").style.display = "inline-block";
-      el("fill-hint").style.display = "block";
-    }
-    if (!extra.skill_version_id) el("save-skill-btn").style.display = "inline-block";
+    showProposal(proposal, extra);
   } catch (err) {
     el("result-meta").textContent = "";
     el("result-text").textContent = `Error: ${err.message}`;
   }
+  offerCloudRetry();
+}
+
+// ---- Stage 5: cloud retry ------------------------------------------------
+// Local stays the default. Cloud is only ever reached by clicking
+// "Retry with cloud…", reading the exact prompt in a preview, and clicking
+// Send. The companion sends the stored, previewed prompt verbatim.
+el("cloud-retry-btn").addEventListener("click", () => {
+  const panel = el("cloud-panel");
+  panel.style.display = "block";
+  panel.replaceChildren(textEl("div", "Send this ask to an external model. Nothing is sent until you review the preview and click Send.", "muted"));
+  const sel = document.createElement("select");
+  for (const p of cloudProviders) {
+    const o = document.createElement("option");
+    o.value = p.name;
+    o.textContent = `${p.name} — ${p.model} @ ${p.destination}`;
+    sel.appendChild(o);
+  }
+  panel.appendChild(sel);
+  let fileBox = null;
+  if (selectedFile) {
+    const lab = document.createElement("label");
+    lab.className = "check";
+    lab.style.display = "block";
+    lab.style.marginTop = "6px";
+    fileBox = document.createElement("input");
+    fileBox.type = "checkbox";
+    lab.append(fileBox, ` Also send the contents of ${selectedFile.relativePath} (off by default)`);
+    panel.appendChild(lab);
+  }
+  const row = document.createElement("div");
+  row.className = "row";
+  row.appendChild(button("Preview what would be sent", () => previewCloud(sel.value, fileBox && fileBox.checked), "primary"));
+  row.appendChild(button("Cancel", () => { panel.style.display = "none"; }));
+  panel.appendChild(row);
+});
+
+async function previewCloud(provider, includeFile) {
+  const panel = el("cloud-panel");
+  try {
+    const pv = await companionFetch("/propose/preview", {
+      method: "POST",
+      body: JSON.stringify(Object.assign(baseRequest(), lastExtra, { provider, include_file_content: !!includeFile })),
+    });
+    panel.replaceChildren();
+    panel.appendChild(textEl("div", `This exact text will be sent to ${pv.provider} (${pv.model}) at ${pv.destination} — ${pv.chars} characters:`, "muted"));
+    const sources = [`page: ${pv.sources.page_url ? pv.sources.page_chars + " chars from " + pv.sources.page_url : "none"}`,
+      `file: ${pv.sources.file ? (pv.sources.file_included ? pv.sources.file + " (contents included)" : pv.sources.file + " (NOT sent)") : "none"}`];
+    panel.appendChild(textEl("div", sources.join(" · "), "muted"));
+    panel.appendChild(textEl("div", pv.prompt, "prompt-box"));
+    let ack = null;
+    if (pv.warnings.length) {
+      for (const w of pv.warnings) panel.appendChild(textEl("div", w, "warn"));
+      const lab = document.createElement("label");
+      lab.style.display = "block";
+      ack = document.createElement("input");
+      ack.type = "checkbox";
+      lab.append(ack, " I have reviewed the warnings and still want to send this");
+      panel.appendChild(lab);
+    }
+    const row = document.createElement("div");
+    row.className = "row";
+    const send = button(`Send to ${pv.provider}`, () => sendCloud(pv, ack && ack.checked), "primary");
+    if (ack) {
+      send.disabled = true;
+      ack.addEventListener("change", () => { send.disabled = !ack.checked; });
+    }
+    row.appendChild(send);
+    row.appendChild(button("Cancel", () => { panel.style.display = "none"; }));
+    panel.appendChild(row);
+  } catch (err) {
+    panel.appendChild(textEl("div", `Error: ${err.message}`, "warn"));
+  }
+}
+
+async function sendCloud(pv, acknowledged) {
+  const panel = el("cloud-panel");
+  panel.style.display = "none";
+  el("result-text").textContent = "";
+  el("result-meta").textContent = `Sending to ${pv.provider}…`;
+  try {
+    const proposal = await companionFetch("/propose", {
+      method: "POST",
+      body: JSON.stringify({ provider: pv.provider, preview_id: pv.preview_id, acknowledge_warnings: !!acknowledged }),
+    });
+    showProposal(proposal, lastExtra);
+  } catch (err) {
+    el("result-meta").textContent = "";
+    el("result-text").textContent = `Error: ${err.message}`;
+  }
+  offerCloudRetry();
 }
 
 el("ask-btn").addEventListener("click", async () => {
@@ -470,7 +579,8 @@ el("toggle-log-btn").addEventListener("click", async () => {
       if (ev.kind === "run") {
         const file = ev.file_ref ? ` · file: ${ev.file_ref.slice(ev.file_ref.indexOf(":") + 1)}` : "";
         const skill = ev.skill_ref ? ` · skill ${ev.skill_ref}` : "";
-        li.textContent = `[${ev.status}] ${ev.action_type || "?"} — "${ev.goal}"${file}${skill} (${ev.at})`;
+        const where = ev.off_machine ? ` · SENT OFF-MACHINE to ${ev.provider} (${ev.model})` : "";
+        li.textContent = `[${ev.status}] ${ev.action_type || "?"} — "${ev.goal}"${file}${skill}${where} (${ev.at})`;
       } else {
         const verb = ev.kind === "grant" ? "folder allowed" : "folder revoked";
         li.textContent = `[${verb}] ${ev.path} (${ev.at})`;

@@ -10,7 +10,10 @@ there instead of installed system-wide).
 Endpoints (all served on 127.0.0.1 only — never 0.0.0.0):
   GET  /health                       -> {"status": "ok", "ollama": bool}
   GET  /pair                         -> {"token": "..."}   (session token, see below)
-  POST /propose                      -> build prompt, call Ollama, validate, log, return proposal
+  POST /propose                      -> build prompt, call the model, validate, log, return proposal
+                                        ("provider" other than ollama needs a confirmed "preview_id")
+  GET  /providers                    -> available providers, whether each is configured / leaves this machine
+  POST /propose/preview              -> Stage 5: exact prompt that WOULD be sent to a cloud provider; sends nothing
   POST /log                          -> update a run's final status (executed/rejected/failed)
   GET  /runs                         -> recent audit-log rows (debugging)
   GET  /activity                     -> runs + folder grant/revoke events (side-panel log)
@@ -46,7 +49,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from propose import build_prompt, parse_model_response, ProposalError
-from providers import OllamaProvider, ProviderError, is_ollama_reachable
+from providers import ProviderError, build_registry, is_configured, load_secrets_file, is_ollama_reachable, provider_status
+import egress
 import skills
 import storage
 
@@ -71,7 +75,14 @@ SKILL_EXPORT_RE = re.compile(r"^/skills/(\d+)/export$")
 
 SESSION_TOKEN = secrets.token_urlsafe(24)
 DB_CONN = storage.connect()
-PROVIDER = OllamaProvider()
+REGISTRY = build_registry()
+PREVIEWS = egress.PreviewStore()
+
+
+def _wants_cloud(body: dict) -> bool:
+    name = body.get("provider") or "ollama"
+    provider = REGISTRY.get(name) if isinstance(name, str) else None
+    return provider is not None and provider.is_cloud
 
 
 def _origin_allowed(origin: str | None) -> bool:
@@ -132,6 +143,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "ok", "ollama": is_ollama_reachable()})
         elif self.path == "/pair":
             self._send_json(200, {"token": SESSION_TOKEN})
+        elif self.path == "/providers":
+            if not self._require_token():
+                self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+                return
+            self._handle_providers()
         elif self.path.startswith("/runs"):
             if not self._require_token():
                 self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
@@ -181,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/propose":
             self._handle_propose(body)
+        elif self.path == "/propose/preview":
+            self._handle_preview(body)
         elif self.path == "/log":
             self._handle_log(body)
         elif self.path == "/files/grant":
@@ -193,74 +211,201 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     # ---- handlers -----------------------------------------------------
-    def _handle_propose(self, body: dict) -> None:
-        if not self._require_token():
-            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
-            return
-
+    def _build_context(self, body: dict, *, include_file: bool = True):
+        """Shared by /propose and /propose/preview. Resolves skill replay,
+        reads the selected file (only if include_file) and builds the
+        prompt. On a bad request it sends the error response itself and
+        returns None."""
         goal = (body.get("goal") or "").strip()
         page_url = body.get("page_url") or None
         page_text = body.get("page_text") or ""
         file_grant_id = body.get("file_grant_id")
         file_relative_path = body.get("file_relative_path")
+        wants_file = file_grant_id is not None and bool(file_relative_path)
+        sends_file = wants_file and include_file
 
         # Replay: the saved goal template replaces whatever goal the client
         # sent, and only an *approved* version is accepted — never a draft.
         skill = None
-        skill_ref = None
         if body.get("skill_version_id") is not None:
             skill = storage.get_approved_version(DB_CONN, body["skill_version_id"]) \
                 if isinstance(body["skill_version_id"], int) else None
             if skill is None:
                 self._send_json(400, {"error": "no approved skill version with that id"})
-                return
-            problem = skills.check_replay_inputs(
-                skill, page_text, file_grant_id is not None and bool(file_relative_path))
+                return None
+            problem = skills.check_replay_inputs(skill, page_text, sends_file)
             if problem:
+                if wants_file and not include_file:
+                    problem += " (This skill needs the file's contents, which are not included in this cloud send.)"
                 self._send_json(400, {"error": problem})
-                return
+                return None
             goal = skill["goal_template"]
-            skill_ref = f"{skill['skill_id']}:v{skill['version']}"
         if not goal:
             self._send_json(400, {"error": "goal is required"})
-            return
+            return None
 
         file_text = None
         file_ref = None
-        if file_grant_id is not None and file_relative_path:
+        if sends_file:
             if not self._require_files_available():
-                return
+                return None
             try:
                 file_grant_id = int(file_grant_id)
             except (TypeError, ValueError):
                 self._send_json(400, {"error": "file_grant_id must be an integer"})
-                return
+                return None
             if storage.get_grant(DB_CONN, file_grant_id) is None:
                 self._send_json(400, {"error": f"no active grant with id {file_grant_id}"})
-                return
+                return None
             try:
                 file_text = mcp_client.read_file_via_mcp(file_grant_id, file_relative_path)
             except mcp_client.MCPError as exc:
                 self._send_json(502, {"error": f"Could not read the selected file: {exc}"})
-                return
+                return None
             file_ref = f"{file_grant_id}:{file_relative_path}"
 
         prompt = build_prompt(
             goal=goal, page_url=page_url or "", page_text=page_text,
-            file_label=file_relative_path, file_text=file_text,
+            file_label=file_relative_path if sends_file else None, file_text=file_text,
         )
+        return {
+            "goal": goal, "page_url": page_url, "prompt": prompt, "skill": skill,
+            "skill_ref": f"{skill['skill_id']}:v{skill['version']}" if skill else None,
+            "file_ref": file_ref, "file_name": file_relative_path if wants_file else None,
+            "file_included": bool(file_text is not None), "page_chars": len(page_text),
+        }
+
+    def _pick_provider(self, body: dict, *, cloud: bool):
+        name = body.get("provider") or "ollama"
+        provider = REGISTRY.get(name) if isinstance(name, str) else None
+        if provider is None:
+            self._send_json(400, {"error": f"unknown provider {name!r}"})
+            return None
+        if cloud and not provider.is_cloud:
+            self._send_json(400, {"error": f"{name!r} stays on this machine; no preview is needed — send it directly."})
+            return None
+        if not cloud and provider.is_cloud:
+            self._send_json(403, {"error": f"{name!r} sends data off this machine: request a preview first, then confirm it."})
+            return None
+        if not is_configured(provider):
+            self._send_json(400, {"error": f"{name!r} has no API key configured (see README, 'External providers')."})
+            return None
+        return provider
+
+    def _handle_providers(self) -> None:
+        self._send_json(200, {"providers": provider_status(REGISTRY), "default": "ollama"})
+
+    def _handle_preview(self, body: dict) -> None:
+        if not self._require_token():
+            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+            return
+        provider = self._pick_provider(body, cloud=True)
+        if provider is None:
+            return
+        include_file = body.get("include_file_content") is True  # opt-in only
+        ctx = self._build_context(body, include_file=include_file)
+        if ctx is None:
+            return
+        prompt = ctx["prompt"]
+        if len(prompt) > egress.MAX_CLOUD_PROMPT_CHARS:
+            self._send_json(400, {"error": f"Prompt is {len(prompt)} characters; the cloud limit is {egress.MAX_CLOUD_PROMPT_CHARS}."})
+            return
+        warnings = [f"Possible {label} found in the text to be sent." for label in egress.scan_for_secrets(prompt)]
+        preview = PREVIEWS.create(provider.name, prompt, {
+            "goal": ctx["goal"], "page_url": ctx["page_url"], "skill_ref": ctx["skill_ref"],
+            "skill_version_id": ctx["skill"]["id"] if ctx["skill"] else None,
+            "file_ref": ctx["file_ref"], "warnings": warnings,
+        })
+        self._send_json(200, {
+            "preview_id": preview.id, "provider": provider.name, "model": provider.model,
+            "destination": provider.destination, "prompt": prompt, "chars": len(prompt),
+            "sources": {
+                "page_url": ctx["page_url"], "page_chars": ctx["page_chars"],
+                "file": ctx["file_name"], "file_included": ctx["file_included"],
+            },
+            "warnings": warnings, "expires_in": egress.PREVIEW_TTL_SECONDS,
+        })
+
+    def _handle_propose(self, body: dict) -> None:
+        if not self._require_token():
+            self._send_json(401, {"error": "missing or invalid X-Companion-Token"})
+            return
+
+        if _wants_cloud(body):
+            self._handle_cloud_propose(body)
+            return
+        provider = self._pick_provider(body, cloud=False)
+        if provider is None:
+            return
+        ctx = self._build_context(body)
+        if ctx is None:
+            return
         try:
-            raw = PROVIDER.generate(prompt)
+            raw = provider.generate(ctx["prompt"])
             proposal = parse_model_response(raw)
         except (ProviderError, ProposalError) as exc:
             self._send_json(502, {"error": str(exc)})
             return
+        self._finish_proposal(provider, ctx["goal"], ctx["page_url"], ctx["file_ref"], ctx["skill"],
+                              ctx["skill_ref"], proposal)
 
+    def _handle_cloud_propose(self, body: dict) -> None:
+        """Sends exactly the prompt the user previewed — never rebuilt."""
+        name = body.get("provider")
+        provider = REGISTRY.get(name) if isinstance(name, str) else None
+        if provider is None or not provider.is_cloud:
+            self._send_json(400, {"error": f"unknown cloud provider {name!r}"})
+            return
+        if not is_configured(provider):
+            self._send_json(400, {"error": f"{name!r} has no API key configured (see README, 'External providers')."})
+            return
+        preview = PREVIEWS.peek(body.get("preview_id"), provider.name)
+        if preview is None:
+            self._send_json(409, {"error": "Preview missing, expired, already used, or for a different provider — preview again."})
+            return
+        if preview.context["warnings"] and body.get("acknowledge_warnings") is not True:
+            self._send_json(409, {"error": "The preview has warnings; acknowledge them to send."})
+            return
+        PREVIEWS.take(preview.id, provider.name)  # single use from here on
+        ctx = preview.context
+        skill = None
+        if ctx["skill_version_id"] is not None:
+            skill = storage.get_approved_version(DB_CONN, ctx["skill_version_id"])
+            if skill is None:
+                self._send_json(409, {"error": "That skill version is no longer approved — preview again."})
+                return
+        try:
+            raw = provider.generate(preview.prompt)
+        except ProviderError as exc:
+            self._record_failed_send(provider, ctx, f"Provider error: {exc}")
+            self._send_json(502, {"error": str(exc)})
+            return
+        try:
+            proposal = parse_model_response(raw)
+        except ProposalError as exc:
+            self._record_failed_send(provider, ctx, f"Invalid model response: {exc}")
+            self._send_json(502, {"error": str(exc)})
+            return
+        self._finish_proposal(provider, ctx["goal"], ctx["page_url"], ctx["file_ref"], skill,
+                              ctx["skill_ref"], proposal)
+
+    def _record_failed_send(self, provider, ctx: dict, detail: str) -> None:
+        """A cloud request was transmitted even if it failed, so it gets an
+        audit row: the log must show every off-machine send."""
+        run_id = secrets.token_hex(8)
         storage.record_proposal(
-            DB_CONN, proposal.id, goal, PROVIDER.model, page_url,
+            DB_CONN, run_id, ctx["goal"], provider.model, ctx["page_url"], "none", {},
+            file_ref=ctx["file_ref"], skill_ref=ctx["skill_ref"],
+            provider=provider.name, off_machine=True)
+        storage.update_status(DB_CONN, run_id, "failed", detail)
+
+    def _finish_proposal(self, provider, goal, page_url, file_ref, skill, skill_ref, proposal) -> None:
+        storage.record_proposal(
+            DB_CONN, proposal.id, goal, provider.model, page_url,
             proposal.action_type,
             {"text": proposal.text, "reasoning": proposal.reasoning, "field_hint": proposal.field_hint},
             file_ref=file_ref, skill_ref=skill_ref,
+            provider=provider.name, off_machine=provider.is_cloud,
         )
         if skill is not None:
             problem = skills.check_expected_action(skill, proposal.action_type)
@@ -274,6 +419,8 @@ class Handler(BaseHTTPRequestHandler):
             "text": proposal.text,
             "field_hint": proposal.field_hint,
             "reasoning": proposal.reasoning,
+            "provider": provider.name,
+            "off_machine": provider.is_cloud,
         })
 
     def _handle_log(self, body: dict) -> None:
@@ -401,6 +548,9 @@ def main() -> None:
     print(f"AI Browser Assistant companion listening on http://{HOST}:{PORT}")
     print(f"Session token (also available at GET /pair): {SESSION_TOKEN}")
     print(f"Audit log: {storage.DEFAULT_DB_PATH}")
+    _, secrets_warning = load_secrets_file()
+    if secrets_warning:
+        print(f"WARNING: {secrets_warning}")
     if not is_ollama_reachable():
         print("WARNING: Ollama not reachable at http://localhost:11434 — start it with `ollama serve`.")
     try:
