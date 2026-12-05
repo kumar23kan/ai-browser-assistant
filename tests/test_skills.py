@@ -105,3 +105,36 @@ def test_suggest_ranks_by_keyword_overlap():
 def test_run_records_skill_ref(conn):
     storage.record_proposal(conn, "r1", "g", "m", None, "answer", {"a": 1}, skill_ref="3:1")
     assert storage.get_run(conn, "r1")["skill_ref"] == "3:1"
+
+
+def test_parse_import_flat_and_list():
+    flat = {"name": "Summarize", "goal_template": "Summarize the page", "needs_page": True,
+            "expected_action_type": "answer"}
+    out = skills.parse_import([flat, {"name": "B", "goal_template": "x"}])
+    assert [n for n, _ in out] == ["Summarize", "B"]
+    assert out[0][1]["needs_page"] is True
+
+
+def test_parse_import_exported_uses_newest_version_and_ignores_status():
+    exported = {"name": "S", "versions": [
+        {"version": 1, "status": "approved", "goal_template": "old"},
+        {"version": 2, "status": "approved", "approved_at": "x", "goal_template": "new"}]}
+    (name, f), = skills.parse_import(exported)
+    assert f["goal_template"] == "new"
+    assert "status" not in f and "approved_at" not in f
+
+
+@pytest.mark.parametrize("bad", [
+    [], "text", 5, [5], {"goal_template": "x"}, {"name": "n"},
+    {"name": "n", "goal_template": "x", "expected_action_type": "delete_everything"},
+    {"name": "n", "versions": []}, {"name": "n", "versions": ["x"]}, [{"name": "n", "goal_template": "x"}] * 21,
+])
+def test_parse_import_rejects_malformed(bad):
+    with pytest.raises(ValueError):
+        skills.parse_import(bad)
+
+
+def test_imported_skill_is_draft_not_replayable(conn):
+    (name, f), = skills.parse_import({"name": "n", "goal_template": "x", "status": "approved"})
+    sid, vid = storage.create_skill_draft(conn, name, f)
+    assert storage.get_approved_version(conn, vid) is None

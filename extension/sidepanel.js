@@ -409,6 +409,28 @@ async function refreshSkills() {
   }
 }
 
+el("import-toggle-btn").addEventListener("click", () => {
+  const box = el("skill-import");
+  box.style.display = box.style.display === "none" ? "block" : "none";
+});
+el("skill-import-cancel-btn").addEventListener("click", () => {
+  el("skill-import").style.display = "none";
+  el("skill-import-status").textContent = "";
+});
+el("skill-import-btn").addEventListener("click", async () => {
+  const status = el("skill-import-status");
+  try {
+    const { created } = await companionFetch("/skills/import", {
+      method: "POST", body: JSON.stringify({ json: el("skill-import-text").value }),
+    });
+    status.textContent = `Imported ${created.length} draft(s). Open "Review draft" below to check and approve.`;
+    el("skill-import-text").value = "";
+    await refreshSkills();
+  } catch (err) {
+    status.textContent = `Import failed: ${err.message}`;
+  }
+});
+
 function openEditor(version) {
   const ed = el("skill-editor");
   ed.style.display = "block";

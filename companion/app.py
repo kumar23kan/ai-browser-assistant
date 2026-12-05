@@ -24,6 +24,7 @@ Endpoints (all served on 127.0.0.1 only — never 0.0.0.0):
   GET  /skills                       -> saved skills with their active (approved) version and any open draft
   GET  /skills/<id>/export           -> a skill and all its versions as JSON
   POST /skills/capture               -> {"run_id"} -> new DRAFT skill seeded from that run (not replayable yet)
+  POST /skills/import                -> {"json": "<pasted text>"} -> new DRAFT skill(s); never approved automatically
   POST /skills/update                -> {"version_id", "name"?, ...fields} -> edit a draft
   POST /skills/approve               -> {"version_id"} -> draft becomes the active, immutable version
   POST /skills/new-draft             -> {"skill_id"} -> copy latest version into an editable draft
@@ -454,6 +455,19 @@ class Handler(BaseHTTPRequestHandler):
                 name, fields = skills.draft_from_run(run)
                 skill_id, version_id = storage.create_skill_draft(DB_CONN, name, fields)
                 self._send_json(200, {"skill_id": skill_id, "version_id": version_id})
+            elif path == "/skills/import":
+                text = body.get("json")
+                if not isinstance(text, str) or not text.strip() or len(text) > skills.MAX_IMPORT_CHARS:
+                    raise ValueError(f"paste the skill JSON (max {skills.MAX_IMPORT_CHARS} characters)")
+                try:
+                    parsed = skills.parse_import(json.loads(text))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"not valid JSON: {exc}")
+                created = []
+                for name, fields in parsed:
+                    skill_id, version_id = storage.create_skill_draft(DB_CONN, name, fields)
+                    created.append({"skill_id": skill_id, "version_id": version_id, "name": name})
+                self._send_json(200, {"created": created})
             elif path == "/skills/update":
                 fields = skills.clean_fields(body)
                 name = skills.clean_name(body["name"]) if body.get("name") else None

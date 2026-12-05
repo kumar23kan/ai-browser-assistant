@@ -76,6 +76,9 @@ go/no-go checkpoint at the end of `ARCHITECTURE.md`.
   **Edit…** makes a new draft version — the approved one stays active
   until you approve the new one. **Export** copies the skill's full
   version history as JSON; **Delete** removes it.
+- **Import skill…** pastes skill JSON written elsewhere (e.g. drafted by a
+  free cloud chat, which costs nothing here) as a *draft* to review and
+  approve; see `SKILL_AUTHORING.md`. Runs then use only local Ollama.
 - After any ask (or if Ollama fails), **Retry with cloud…** appears if a
   provider key is configured. It shows the exact prompt, destination and
   size first; nothing is sent until you click **Send**. File contents are

@@ -77,6 +77,18 @@
       <strong>Skills</strong>
       <span class="muted">saved, reviewed recipes — running one still needs your Approve click</span>
     </div>
+    <div class="row">
+      <button id="import-toggle-btn">Import skill…</button>
+    </div>
+    <div id="skill-import" class="editor" style="display:none;">
+      <div class="muted">Paste skill JSON written elsewhere (e.g. by a cloud chat model). It is imported as a draft only — review it, then Approve. See SKILL_AUTHORING.md.</div>
+      <textarea id="skill-import-text" rows="6" placeholder='{"name": "...", "goal_template": "...", ...}'></textarea>
+      <div class="row">
+        <button id="skill-import-btn" class="primary">Import as draft</button>
+        <button id="skill-import-cancel-btn">Cancel</button>
+      </div>
+      <div id="skill-import-status" class="muted"></div>
+    </div>
     <div id="skill-editor" class="editor" style="display:none;"></div>
     <div id="skills-list" class="muted">No skills yet. Ask something, then use "Save as skill…".</div>
   </section>

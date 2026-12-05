@@ -49,6 +49,34 @@ def clean_name(name) -> str:
     return name
 
 
+MAX_IMPORT_SKILLS = 20
+MAX_IMPORT_CHARS = 50_000
+
+
+def parse_import(raw) -> list[tuple[str, dict]]:
+    """Turn pasted JSON (a skill from this app's Export, a flat
+    {name, goal_template, ...} object, or a list of either) into
+    [(name, cleaned_fields)]. Anything about status/approval in the input
+    is ignored: imports only ever become drafts. For an exported skill
+    with several versions, only the newest version's fields are used.
+    Raises ValueError on anything malformed."""
+    items = raw if isinstance(raw, list) else [raw]
+    if not items or len(items) > MAX_IMPORT_SKILLS:
+        raise ValueError(f"import 1-{MAX_IMPORT_SKILLS} skills at a time")
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("each skill must be a JSON object")
+        source = item
+        versions = item.get("versions")
+        if versions is not None:
+            if not isinstance(versions, list) or not versions or not all(isinstance(v, dict) for v in versions):
+                raise ValueError("'versions' must be a non-empty list of objects")
+            source = max(versions, key=lambda v: v.get("version") if isinstance(v.get("version"), int) else 0)
+        out.append((clean_name(item.get("name")), clean_fields(source)))
+    return out
+
+
 def draft_from_run(run: dict) -> tuple[str, dict]:
     """Seed a draft from a finished run. Only the user's own goal and the
     run's shape (page/file used, action type) are captured — never page
